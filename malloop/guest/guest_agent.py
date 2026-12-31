@@ -10,6 +10,7 @@ Start at boot:  python guest_agent.py --token <MALLOOP_GUEST_TOKEN> --host 0.0.0
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -21,6 +22,8 @@ SAMPLE_DIR = WORK / "sample"
 OUT_DIR = WORK / "out"
 TOKEN = ""
 state = {"sample": None}
+# What rundll32 may be asked to call: a plain name or "#ordinal". The host checks it against the real export table.
+EXPORT = re.compile(r"#[0-9]{1,5}|[A-Za-z0-9_?@$.]{1,200}")
 
 
 def ps(script: str, timeout: int = 120) -> str:
@@ -61,16 +64,19 @@ def sysmon_events(since_iso: str) -> list[dict]:
     return parsed
 
 
-def launch_command(sample: Path, args: list[str], export: str | None) -> list[str] | str:
+def launch_command(sample: Path, args: list[str], export: str | None) -> list[str]:
     """How to start the sample. `export` makes it a DLL whatever its extension; the host has checked it is one."""
     ext = sample.suffix.lower()
     if export or ext == ".dll":
-        if not ext:
-            # LoadLibrary appends .dll to a name without an extension, and samples are often named by hash.
-            sample = Path(shutil.copyfile(sample, sample.with_name(sample.name + ".dll")))
-        # A string, not a list: rundll32 parses its own command line and needs `"path",Export`, but Popen would
-        # quote the whole argument when the path contains a space.
-        return f'rundll32.exe "{sample}",{export or "DllMain"} {subprocess.list2cmdline(args)}'.rstrip()
+        export = export or "DllMain"
+        if not EXPORT.fullmatch(export):
+            raise ValueError(f"malformed export {export!r}")
+        # LoadLibrary appends .dll to a name without an extension (samples are often named by hash), and rundll32
+        # splits `path,Export` at spaces and commas. Give such samples a name that survives both.
+        name = re.sub(r'[\s,"]', "_", sample.name) + ("" if ext else ".dll")
+        if name != sample.name:
+            sample = Path(shutil.copyfile(sample, sample.with_name(name)))
+        return ["rundll32.exe", f"{sample},{export}", *args]
     launcher = {
         ".ps1": ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(sample)],
         ".js": ["wscript.exe", str(sample)], ".vbs": ["wscript.exe", str(sample)],
@@ -104,7 +110,7 @@ def run_sample(duration: int, args: list[str], network: str, dump: bool = False,
         cmd = launch_command(sample, args, export)
         proc = subprocess.Popen(cmd, cwd=str(SAMPLE_DIR))
         launch.update(pid=proc.pid, cmd=cmd)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         launch["error"] = str(e)
 
     time.sleep(duration)

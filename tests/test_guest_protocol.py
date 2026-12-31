@@ -190,21 +190,26 @@ def test_guest_that_ignores_the_export_is_flagged(guest, tmp_path, monkeypatch):
 
 
 def test_launch_command(tmp_path):
-    dll = tmp_path / "my sample.dll"
-    # rundll32 parses its own command line: only the path may be quoted, never "path,Export" as a whole
-    assert guest_agent.launch_command(dll, ["a b", "c"], "StartW") == f'rundll32.exe "{dll}",StartW "a b" c'
-    assert guest_agent.launch_command(dll, [], "#2") == f'rundll32.exe "{dll}",#2'
-    assert guest_agent.launch_command(dll, [], None) == f'rundll32.exe "{dll}",DllMain'
-    exe = tmp_path / "x.exe"
+    dll = tmp_path / "x.dll"
+    assert guest_agent.launch_command(dll, ["a b", "c"], "StartW") == ["rundll32.exe", f"{dll},StartW", "a b", "c"]
+    assert guest_agent.launch_command(dll, [], "#2") == ["rundll32.exe", f"{dll},#2"]
+    assert guest_agent.launch_command(dll, [], None) == ["rundll32.exe", f"{dll},DllMain"]
+    ocx = tmp_path / "x.ocx"
+    assert guest_agent.launch_command(ocx, [], "StartW") == ["rundll32.exe", f"{ocx},StartW"]
+    exe = tmp_path / "x y.exe"
     assert guest_agent.launch_command(exe, ["-i"], None) == [str(exe), "-i"]
 
 
-def test_launch_command_for_a_dll_without_an_extension(tmp_path):
-    """Samples are often named by hash. LoadLibrary would look for `<hash>.dll`, so give it that file."""
-    sample = tmp_path / "0123abcd"
+@pytest.mark.parametrize("name,safe", [("0123abcd", "0123abcd.dll"), ("my sample,1.dll", "my_sample_1.dll")])
+def test_dll_with_a_name_rundll32_cannot_load_is_copied(tmp_path, name, safe):
+    """LoadLibrary appends .dll to a name without an extension, and rundll32 splits `path,Export` at spaces and commas."""
+    sample = tmp_path / name
     sample.write_bytes(b"MZ")
-    copy = tmp_path / "0123abcd.dll"
-    assert guest_agent.launch_command(sample, [], "StartW") == f'rundll32.exe "{copy}",StartW'
-    assert copy.read_bytes() == b"MZ"
-    ocx = tmp_path / "x.ocx"
-    assert guest_agent.launch_command(ocx, [], "StartW") == f'rundll32.exe "{ocx}",StartW'
+    assert guest_agent.launch_command(sample, [], "StartW") == ["rundll32.exe", f"{tmp_path / safe},StartW"]
+    assert (tmp_path / safe).read_bytes() == b"MZ"
+
+
+@pytest.mark.parametrize("export", ["a b", "x,y", 'x"', "#", "#x", "a&b"])
+def test_guest_refuses_malformed_exports(tmp_path, export):
+    with pytest.raises(ValueError):
+        guest_agent.launch_command(tmp_path / "x.dll", [], export)

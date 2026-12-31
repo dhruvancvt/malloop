@@ -50,7 +50,7 @@ class Sandbox(ABC):
         raise TimeoutError("guest agent did not come up")
 
     def detonate(self, sample: Path, duration: int, args: list[str], network: str, out_dir: Path,
-                 dump: bool = False) -> dict:
+                 dump: bool = False, export: str | None = None) -> dict:
         """Restore -> upload -> run -> collect -> power off. Returns the guest's telemetry report, plus a
         summary of the captured traffic and, for `simulated` runs, of what the fake DNS was asked."""
         # Kept beside out_dir, not in it: artifact names come from the guest, so a sample could otherwise
@@ -64,9 +64,17 @@ class Sandbox(ABC):
                 self._guest("POST", "/sample", files={"file": (sample.name, f)}).raise_for_status()
             with dns or contextlib.nullcontext():
                 resp = self._guest("POST", "/run", json={"duration": duration, "args": args, "network": network,
-                                                         "dump": dump}, timeout=duration + 120)
+                                                         "dump": dump, "export": export},
+                                   timeout=duration + 120)
             resp.raise_for_status()
             report = resp.json()
+            # An older guest still loads a file named .dll through DllMain, so only that case needs no warning.
+            default_load = export == "DllMain" and sample.suffix.lower() == ".dll"
+            if (export and not default_load and "launch" in report
+                    and (report["launch"] or {}).get("export") != export):
+                report["export_note"] = (f"{export} was not called: the guest agent in the VM snapshot predates export "
+                                         "selection, so it started the file by its extension. Update guest_agent.py in "
+                                         "the VM and retake the snapshot.")
             for name in report.get("artifacts", []):
                 blob = self._guest("GET", f"/artifact/{name}", timeout=120)
                 if blob.ok:

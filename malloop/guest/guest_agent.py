@@ -10,6 +10,7 @@ Start at boot:  python guest_agent.py --token <MALLOOP_GUEST_TOKEN> --host 0.0.0
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -21,6 +22,8 @@ SAMPLE_DIR = WORK / "sample"
 OUT_DIR = WORK / "out"
 TOKEN = ""
 state = {"sample": None}
+# What rundll32 may be asked to call: a plain name or "#ordinal". The host checks it against the real export table.
+EXPORT = re.compile(r"#[0-9]{1,5}|[A-Za-z0-9_?@$.]{1,200}")
 
 
 def ps(script: str, timeout: int = 120) -> str:
@@ -61,7 +64,28 @@ def sysmon_events(since_iso: str) -> list[dict]:
     return parsed
 
 
-def run_sample(duration: int, args: list[str], network: str, dump: bool = False) -> dict:
+def launch_command(sample: Path, args: list[str], export: str | None) -> list[str]:
+    """How to start the sample. `export` makes it a DLL whatever its extension; the host has checked it is one."""
+    ext = sample.suffix.lower()
+    if export or ext == ".dll":
+        export = export or "DllMain"
+        if not EXPORT.fullmatch(export):
+            raise ValueError(f"malformed export {export!r}")
+        # LoadLibrary appends .dll to a name without an extension (samples are often named by hash), and rundll32
+        # splits `path,Export` at spaces and commas. Give such samples a name that survives both.
+        name = re.sub(r'[\s,"]', "_", sample.name) + ("" if ext else ".dll")
+        if name != sample.name:
+            sample = Path(shutil.copyfile(sample, sample.with_name(name)))
+        return ["rundll32.exe", f"{sample},{export}", *args]
+    launcher = {
+        ".ps1": ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(sample)],
+        ".js": ["wscript.exe", str(sample)], ".vbs": ["wscript.exe", str(sample)],
+        ".msi": ["msiexec", "/i", str(sample), "/qn"],
+    }.get(ext, [str(sample)])
+    return launcher + list(args)
+
+
+def run_sample(duration: int, args: list[str], network: str, dump: bool = False, export: str | None = None) -> dict:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     sample = state["sample"]
     if not sample:
@@ -80,18 +104,14 @@ def run_sample(duration: int, args: list[str], network: str, dump: bool = False)
 
     before = snapshot_processes()
     start_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
-    ext = sample.suffix.lower()
-    launcher = {
-        ".dll": ["rundll32.exe", f"{sample},DllMain"],
-        ".ps1": ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(sample)],
-        ".js": ["wscript.exe", str(sample)], ".vbs": ["wscript.exe", str(sample)],
-        ".msi": ["msiexec", "/i", str(sample), "/qn"],
-    }.get(ext, [str(sample)])
+    # `export` is echoed so the host can tell it was honoured: this file is baked into the VM snapshot and may be older.
+    launch = {"export": export} if export else {}
     try:
-        proc = subprocess.Popen(launcher + list(args), cwd=str(SAMPLE_DIR))
-        launch = {"pid": proc.pid, "cmd": launcher + list(args)}
-    except OSError as e:
-        launch = {"error": str(e)}
+        cmd = launch_command(sample, args, export)
+        proc = subprocess.Popen(cmd, cwd=str(SAMPLE_DIR))
+        launch.update(pid=proc.pid, cmd=cmd)
+    except (OSError, ValueError) as e:
+        launch["error"] = str(e)
 
     time.sleep(duration)
     after = snapshot_processes()
@@ -181,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
         req = json.loads(body or b"{}")
         if self.path == "/run":
             return self._json(run_sample(int(req["duration"]), req.get("args", []), req.get("network", "none"),
-                                             bool(req.get("dump", False))))
+                                         bool(req.get("dump", False)), req.get("export")))
         self.send_error(404)
 
 

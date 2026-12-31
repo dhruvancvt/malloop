@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import config
+from .brief import compact_exports
 from .evidence import Run
 from .sandbox import Sandbox
 from .static_analysis import Ghidra, run_static
@@ -93,6 +94,14 @@ TOOLS = [
             "properties": {
                 "duration_seconds": {"type": "integer", "minimum": 15, "maximum": 300},
                 "args": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+                "export": {
+                    "type": "string",
+                    "description": (
+                        "DLL targets only: the export to call through rundll32, as a name or '#ordinal' from the "
+                        "`exports` list. `args` are passed to it as its command line. Omit it to only load the DLL, "
+                        "which runs DllMain and nothing else."
+                    ),
+                },
                 "network": {"type": "string", "enum": ["none", "simulated"]},
                 "dump_new_processes": {"type": "boolean", "description": "Full memory dump of up to 5 spawned processes (for unpacked payloads)."},
                 "hypothesis": {"type": "string", "description": "What you expect to observe and why."},
@@ -153,6 +162,7 @@ def summarize_dynamic(report: dict) -> dict:
 
     return {
         "launch": report.get("launch"),
+        **({"export_note": report["export_note"]} if "export_note" in report else {}),
         "event_counts_by_id": dict(by_id),
         "processes_created": [f'{e.get("ParentImage")} -> {e.get("CommandLine")}' for e in ev if e["id"] == 1][:40],
         "files_created": uniq({11}, "TargetFilename"),
@@ -185,6 +195,30 @@ def compact_tree(nodes: list[dict], node_triage: dict[str, dict]) -> list[dict]:
             "duplicate_of": n["duplicate_of"], "unpacked_via": n["method"], "notes": n["notes"] or None,
         }.items() if v is not None})
     return out
+
+
+# Names rundll32's own command-line parser reads as one token. Any other export is called by ordinal.
+RUNDLL32_SAFE_NAME = re.compile(r"[A-Za-z0-9_?@$.]{1,200}")
+
+
+def resolve_export(pe: dict, export: str) -> tuple[str | None, dict | None]:
+    """Match the agent's choice against the target's real export table: (rundll32 entry point, None) or (None, error).
+    Only a safe name or '#ordinal' from that table is ever returned, never the agent's own text."""
+    if not pe.get("is_dll"):
+        return None, {"error": "export applies only to DLLs, and the current target is not a DLL (or its PE headers "
+                               "could not be parsed). Retry without export."}
+    exports = pe.get("exports") or []
+    ordinal = re.fullmatch(r"#([0-9]{1,5})", str(export))
+    match = next((e for e in exports if (e["ordinal"] == int(ordinal[1]) if ordinal else e["name"] == export)), None)
+    if match is None:
+        return None, {"error": f"the current target has no export {str(export)[:100]!r}. Use a name or '#ordinal' "
+                               "from its exports.", "exports": compact_exports(exports)}
+    if match.get("forwarder"):
+        return None, {"error": f"that export is forwarded to {match['forwarder'][:200]}, so calling it runs no code "
+                               "from this DLL", "exports": compact_exports(exports)}
+    if not ordinal and RUNDLL32_SAFE_NAME.fullmatch(match["name"]):
+        return match["name"], None
+    return f"#{match['ordinal']}", None
 
 
 class ToolExecutor:
@@ -232,7 +266,11 @@ class ToolExecutor:
         self.target = node
         self.run.save(f"triage_{node_id}", triage_report)
         self.run.save(f"static_{node_id}", static_report)
-        return {"target": node_id, "name": node["name"], "triage": triage_report, "static": static_report}
+        exports = triage_report.get("pe", {}).get("exports")
+        # First, because the model's copy of this result is clipped from the end and import tables are long.
+        return {"target": node_id, "name": node["name"],
+                **({"exports": compact_exports(exports)} if exports else {}),
+                "triage": triage_report, "static": static_report}
 
     def _decompile_function(self, target: str) -> dict:
         return self.ghidra.decompile(target)
@@ -262,7 +300,8 @@ class ToolExecutor:
         return result
 
     def _run_dynamic(self, duration_seconds: int, network: str, hypothesis: str,
-                     args: list[str] | None = None, dump_new_processes: bool = False) -> dict:
+                     args: list[str] | None = None, dump_new_processes: bool = False,
+                     export: str | None = None) -> dict:
         if not self.sandbox.available:
             return {"error": "dynamic analysis is unavailable: no sandbox VM is configured"}
         duration_seconds = max(15, min(300, int(duration_seconds)))
@@ -271,6 +310,14 @@ class ToolExecutor:
         if self.target["type"] not in WINDOWS_RUNNABLE:
             return {"error": f"current target is type '{self.target['type']}'; the sandbox only has a Windows "
                              "guest. Analyze it statically, or switch_target to a Windows-runnable file."}
+        pe = self.node_triage.get(self.target["id"], {}).get("pe", {})
+        if export is not None:
+            export, error = resolve_export(pe, export)
+            if error:
+                return error
+        elif pe.get("is_dll"):
+            # Said explicitly because the guest goes by extension, and would run a DLL named by hash as an EXE.
+            export = "DllMain"
         remaining = config.MAX_DYNAMIC_SECONDS_TOTAL - self.run.dynamic_seconds_used
         if duration_seconds > remaining:
             return {"error": f"dynamic budget exhausted ({remaining}s left)"}
@@ -279,7 +326,7 @@ class ToolExecutor:
         out_dir = self.run.run_dir / "artifacts" / f"dynamic{n}"
         out_dir.mkdir(parents=True, exist_ok=True)
         raw = self.sandbox.detonate(self.run.sample, duration_seconds, args or [], network, out_dir,
-                                    dump=dump_new_processes)
+                                    dump=dump_new_processes, export=export)
         self.dynamic_reports.append(raw)
         self.run.save(f"dynamic{n}_raw", raw)
         return {"dynamic_run": n, **summarize_dynamic(raw)}

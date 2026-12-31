@@ -8,6 +8,7 @@ import re
 from types import SimpleNamespace
 
 import pytest
+from test_triage import make_pe
 from test_unpack import make_dmg, make_macho64, zip_bytes
 
 from malloop import cli, config
@@ -75,8 +76,9 @@ class FakeSandbox(Sandbox):
     def poweroff(self):
         pass
 
-    def detonate(self, sample, duration, args, network, out_dir, dump=False):
-        self.calls.append({"sample": sample, "duration": duration, "args": args, "network": network, "dump": dump})
+    def detonate(self, sample, duration, args, network, out_dir, dump=False, export=None):
+        self.calls.append({"sample": sample, "duration": duration, "args": args, "network": network, "dump": dump,
+                           "export": export})
         (out_dir / "sysmon.json").write_text("[]")
         return {
             "launch": {"pid": 4242, "cmd": [str(sample)]},
@@ -392,3 +394,72 @@ def test_crash_marks_the_run_failed_instead_of_leaving_it_live(workspace):
     status = json.loads((run_dir / "status.json").read_text())
     assert status == {"stage": "failed", "error": "TypeError: Could not resolve authentication method",
                       "ts": status["ts"]}
+
+
+def dll_executor(tmp_path, data: bytes, name="x.dll"):
+    from malloop.evidence import Run
+    from malloop.tools import ToolExecutor
+    from malloop.triage import triage
+
+    path = tmp_path / name
+    path.write_bytes(data)
+    node = {"id": "n0", "name": name, "path": str(path), "type": "pe", "duplicate_of": None}
+    report, _ = triage(path, tmp_path / "no-rules")
+    sandbox = FakeSandbox()
+    run = Run.create(tmp_path / "runs", path, "0" * 64)
+    return ToolExecutor(run, None, sandbox, [], [node], {"n0": report}, node), sandbox
+
+
+def detonate(ex, **kw):
+    return ex.execute("run_dynamic", {"duration_seconds": 15, "network": "none", "hypothesis": "h", **kw})
+
+
+def test_run_dynamic_calls_the_chosen_export(tmp_path):
+    ex, sandbox = dll_executor(tmp_path, make_pe(["StartW", None, "run<int>", "#1"]))
+    for asked, launched in [("StartW", "StartW"), ("#1", "#1"), ("#2", "#2"),
+                            # Unusual names never reach the guest's command line: they go by ordinal instead
+                            ("run<int>", "#3")]:
+        r = detonate(ex, **({"export": asked} if asked else {}))
+        assert "error" not in r, r
+        assert sandbox.calls[-1]["export"] == launched
+
+
+def test_run_dynamic_refuses_unusable_exports_without_spending_budget(tmp_path):
+    ex, sandbox = dll_executor(tmp_path, make_pe(["StartW", ("Sleep", "KERNEL32.Sleep")]))
+    r = detonate(ex, export="Nope")
+    assert "no export" in r["error"] and r["exports"]["callable"] == ["#1 StartW"]
+    for bad in ("#99", "#x", "StartW & calc.exe", 7):
+        assert "no export" in detonate(ex, export=bad)["error"]
+    assert "forwarded to KERNEL32.Sleep" in detonate(ex, export="Sleep")["error"]
+
+    exe, exe_sandbox = dll_executor(tmp_path, make_pe(["StartW"], dll=False), name="x.exe")
+    assert "not a DLL" in detonate(exe, export="StartW")["error"]
+    malformed, _ = dll_executor(tmp_path, MALFORMED_PE, name="bad.dll")
+    assert "not a DLL" in detonate(malformed, export="StartW")["error"]
+
+    assert sandbox.calls == [] and exe_sandbox.calls == []
+    assert ex.run.dynamic_seconds_used == 0
+
+
+def test_switch_target_shows_exports_ahead_of_bulky_sections(tmp_path, workspace):
+    ex, _ = dll_executor(tmp_path, make_pe(["StartW"]))
+    r = ex.execute("switch_target", {"node_id": "n0"})
+    assert r["exports"] == {"count": 1, "forwarded": 0, "callable": ["#1 StartW"]}
+    assert list(r).index("exports") < list(r).index("triage")   # the model's copy is clipped from the end
+
+
+def test_dynamic_summary_keeps_the_export_warning():
+    from malloop.tools import summarize_dynamic
+    assert summarize_dynamic({"export_note": "old guest"})["export_note"] == "old guest"
+    assert "export_note" not in summarize_dynamic({})
+
+
+def test_run_dynamic_loads_a_dll_whatever_its_filename(tmp_path):
+    """The guest picks a launcher by extension, so the host has to say that `<hash>` or `x.dat` is a DLL."""
+    for name in ("0123abcd", "x.dat", "x.dll"):
+        ex, sandbox = dll_executor(tmp_path, make_pe(["StartW"]), name=name)
+        assert "error" not in detonate(ex)
+        assert sandbox.calls[-1]["export"] == "DllMain"
+    ex, sandbox = dll_executor(tmp_path, make_pe(["StartW"], dll=False), name="x.exe")
+    detonate(ex)
+    assert sandbox.calls[-1]["export"] is None

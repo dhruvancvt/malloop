@@ -33,13 +33,27 @@ def _truncate(text: str, n: int) -> str:
     return text if len(text) <= n else text[:n] + f" ...[+{len(text) - n} chars]"
 
 
+def compact_exports(exports: list[dict], limit: int = 60) -> dict:
+    """The exports a DLL implements itself, as "#ordinal name". Forwarders are only counted: a side-loading proxy
+    can have hundreds, and they would hide the one export that holds the payload."""
+    own = [e for e in exports if not e.get("forwarder")]
+    out = {"count": len(exports), "forwarded": len(exports) - len(own),
+           "callable": [f"#{e['ordinal']}" + (f" {_truncate(e['name'], 100)}" if e["name"] else "")
+                        for e in own[:limit]]}
+    if len(own) > limit:
+        out["callable_omitted"] = len(own) - limit
+    return out
+
+
 def _compact_triage(t: dict) -> dict:
     out = {k: v for k, v in t.items() if k not in ("pe", "iocs")}
     out["iocs"] = {k: v[:25] for k, v in (t.get("iocs") or {}).items() if v}
     pe = t.get("pe")
     if isinstance(pe, dict) and "imports" in pe:
         imports = pe.get("imports") or {}
-        out["pe"] = {k: v for k, v in pe.items() if k != "imports"}
+        out["pe"] = {k: v for k, v in pe.items() if k not in ("imports", "exports")}
+        if pe.get("exports"):
+            out["pe"]["exports"] = compact_exports(pe["exports"])
         out["pe"]["import_counts"] = {dll: len(fns) for dll, fns in imports.items()}
         out["pe"]["suspicious_imports"] = sorted({f for fns in imports.values() for f in fns if f in SUSPICIOUS_APIS})
     elif pe is not None:

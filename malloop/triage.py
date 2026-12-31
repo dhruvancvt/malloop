@@ -75,6 +75,18 @@ def extract_iocs(strs: list[str]) -> dict[str, list[str]]:
     return {k: sorted(set(re.findall(p, blob, re.I)))[:100] for k, p in IOC_PATTERNS.items()}
 
 
+def _exports(pe) -> list[dict]:
+    """Exported functions as {ordinal, name (None if ordinal-only), forwarder (only if forwarded)}. pefile bounds
+    the count and the name lengths."""
+    out = []
+    for sym in getattr(getattr(pe, "DIRECTORY_ENTRY_EXPORT", None), "symbols", []):
+        entry = {"ordinal": sym.ordinal, "name": sym.name.decode(errors="replace") if sym.name else None}
+        if sym.forwarder:
+            entry["forwarder"] = sym.forwarder.decode(errors="replace")
+        out.append(entry)
+    return sorted(out, key=lambda e: e["ordinal"])
+
+
 def pe_info(path: Path) -> dict:
     try:
         import pefile
@@ -105,6 +117,7 @@ def pe_info(path: Path) -> dict:
             }
             for s in pe.sections
         ],
+        "exports": _exports(pe),
         "imports": imports,
         "signed": bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[4].Size),
     }

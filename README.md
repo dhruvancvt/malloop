@@ -276,6 +276,12 @@ surfaced most of the gotchas below, so it's documented in full.
 
 Every `run_dynamic` call restores `clean`, detonates, collects data and hard powers off the VM.
 
+DLLs are started with `rundll32`. By default that only loads the DLL, so only `DllMain` runs. The agent can instead
+pick one of the DLL's exports by name or ordinal, and the choice is checked against the export table read during triage.
+
+`guest_agent.py` is baked into the `clean` snapshot. After updating malloop, copy the new version into the VM and retake
+the snapshot. If a DLL export was requested and the VM's copy is too old to call it, the run's result says so.
+
 ### A dangerous VirtualBox input gotcha
 
 If you ever drive the VM's console window directly instead of over the guest agent's HTTP API:

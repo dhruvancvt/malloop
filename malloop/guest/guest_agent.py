@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PureWindowsPath
@@ -75,8 +76,10 @@ def collect_drops(events: list[dict], sample: str) -> tuple[list[dict], list[dic
     Windows activity or a flood of junk files can't use up the limits. Returns (collected, not collected).
     """
     ours = {sample.lower()}
+    # Matched on the folder, not the file: a DLL whose name rundll32 can't parse is launched from a renamed copy.
+    folder = PureWindowsPath(sample).parent
     ours |= {e["Image"].lower() for e in events
-             if e["id"] == 1 and "Image" in e and sample.lower() in e.get("CommandLine", "").lower()}
+             if e["id"] == 1 and "Image" in e and f"{folder}\\".lower() in e.get("CommandLine", "").lower()}
     starts = [(e["ParentImage"].lower(), e["Image"].lower()) for e in events
               if e["id"] == 1 and "Image" in e and "ParentImage" in e]
     grew = True
@@ -94,6 +97,8 @@ def collect_drops(events: list[dict], sample: str) -> tuple[list[dict], list[dic
         if path.lower() == sample.lower() or Path(path).parent == OUT_DIR:
             continue
         image = e.get("Image", "")
+        if PureWindowsPath(path).parent == folder and image.lower() == sys.executable.lower():
+            continue  # written by this agent: the upload, or a renamed copy of it
         known = writers.get(path)
         if known is None or (image.lower() in ours and known.lower() not in ours):
             writers[path] = image

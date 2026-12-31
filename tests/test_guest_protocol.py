@@ -6,9 +6,11 @@ so nothing is ever executed.
 """
 import http.client
 import re
+import sys
 import threading
+import time
 from http.server import ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -258,6 +260,18 @@ def test_dump_survives_procdump_name_substitution(drops, monkeypatch):
     assert [p.name for p in guest_agent.OUT_DIR.iterdir()] == ["pid1592.dmp"]
 
 
+def test_drops_are_credited_when_the_sample_ran_from_a_renamed_copy(drops):
+    """rundll32 can't take a path with spaces or commas, so such a DLL may be launched from a copy beside it."""
+    payload, copy = drops / "stage2.exe", drops / "my_lib.dll"
+    payload.write_bytes(b"MZ payload")
+    copy.write_bytes(b"MZ copy")
+    sample, rundll = str(drops / "my lib.dll"), "C:\\Windows\\System32\\rundll32.exe"
+    start = {"id": 1, "Image": rundll, "ParentImage": sys.executable,
+             "CommandLine": f'rundll32.exe "{PureWindowsPath(copy)},Run"'}
+    got, _ = guest_agent.collect_drops([created(payload, rundll), created(copy, sys.executable), start], sample)
+    assert [(g["path"], g["from_sample"]) for g in got] == [(str(payload), True)]  # and our own copy isn't a drop
+
+
 def test_sample_processes_are_dumped_first():
     procs = {p: {"ProcessId": p, "ParentProcessId": pp} for p, pp in [(5, 1), (6, 1), (90, 80), (80, 70), (70, 4)]}
     assert guest_agent.dump_order(procs, before={6: {}}, root=70) == [70, 80, 90, 5]
@@ -309,3 +323,37 @@ def test_artifact_redirects_are_not_followed(guest, tmp_path, monkeypatch):
     monkeypatch.setattr(guest_agent.Handler, "do_GET", do_GET)
     report, out = detonate_with(monkeypatch, tmp_path, {"a": b"1", "secret": b"2"}, artifacts=["a"])
     assert list(out.iterdir()) == [] and report["artifacts_not_collected"][0]["name"] == "a"
+
+
+@pytest.mark.parametrize("drip_headers", [False, True])
+def test_slow_transfer_cannot_outlast_the_time_limit(guest, tmp_path, monkeypatch, drip_headers):
+    """A byte at a time never trips a socket timeout, so the limit has to hold on its own."""
+    real = guest_agent.Handler.do_GET
+    stop = threading.Event()
+
+    def do_GET(self):
+        if not self.path.startswith("/artifact/"):
+            return real(self)
+        if not drip_headers:
+            self.send_response(200)
+            self.send_header("Content-Length", "100000")
+            self.end_headers()
+        try:
+            while not stop.wait(0.05):
+                self.wfile.write(b"x")
+        except OSError:
+            pass
+
+    monkeypatch.setattr(guest_agent.Handler, "do_GET", do_GET)
+    monkeypatch.setattr(config, "ARTIFACT_MAX_SECONDS", 1)
+    timer = threading.Timer(8, stop.set)  # so a regression fails instead of hanging
+    timer.start()
+    began = time.monotonic()
+    try:
+        report, out = detonate_with(monkeypatch, tmp_path, {"a": b"1", "b": b"2"})
+        assert time.monotonic() - began < 5
+        assert [m["reason"] for m in report["artifacts_not_collected"]] == ["ran out of collection time"] * 2
+        assert not (out / "a").exists()
+    finally:
+        timer.cancel()
+        stop.set()

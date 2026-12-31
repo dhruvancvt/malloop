@@ -187,6 +187,45 @@ def summarize_dynamic(report: dict) -> dict:
     }
 
 
+def _lists_in(obj, path: str = "") -> list[tuple[str, list]]:
+    """Every list inside nested dicts and lists, with a dotted path naming where it is."""
+    out = [(path, obj)] if isinstance(obj, list) else []
+    items = obj.items() if isinstance(obj, dict) else ((None, v) for v in obj)
+    for key, value in items:
+        if isinstance(value, (dict, list)):
+            out += _lists_in(value, path if key is None else f"{path}.{key}".lstrip("."))
+    return out
+
+
+def _cut_strings(obj, limit: int):
+    if isinstance(obj, str):
+        return obj if len(obj) <= limit else f"{obj[:limit]}...[+{len(obj) - limit} chars]"
+    if isinstance(obj, dict):
+        return {k: _cut_strings(v, limit) for k, v in obj.items()}
+    return [_cut_strings(v, limit) for v in obj] if isinstance(obj, list) else obj
+
+
+def fit_output(result: dict, limit: int) -> dict:
+    """Shrink a result to `limit` chars of JSON by thinning whichever list is biggest, so a busy section can't push
+    the ones after it past the final clip. `omitted_to_fit` counts the dropped entries per list."""
+    def size(obj) -> int:
+        return len(json.dumps(obj, default=str))
+
+    if size(result) <= limit:
+        return result
+    result = _cut_strings(result, 500)
+    omitted = Counter()
+    while size(result) + size(omitted) + 30 > limit:
+        path, biggest = max(((p, x) for p, x in _lists_in(result) if len(x) > 1), key=lambda c: size(c[1]),
+                            default=(None, None))
+        if biggest is None:
+            break
+        drop = max(1, len(biggest) // 4)
+        del biggest[-drop:]
+        omitted[path] += drop
+    return {**result, "omitted_to_fit": dict(omitted)} if omitted else result
+
+
 def _network_capture(report: dict) -> dict:
     out = {k: report[k] for k in ("pcap", "fake_dns") if k in report}
     sent_to_us = (report.get("pcap") or {}).get("dns_servers_asked", {}).get(config.FAKEDNS_BIND)
@@ -381,7 +420,8 @@ class ToolExecutor:
                                     dump=dump_new_processes)
         self.dynamic_reports.append(raw)
         self.run.save(f"dynamic{n}_raw", raw)
-        return {"dynamic_run": n, **self._add_new_files(n, raw, out_dir), **summarize_dynamic(raw)}
+        return fit_output({"dynamic_run": n, **self._add_new_files(n, raw, out_dir), **summarize_dynamic(raw)},
+                          config.MAX_TOOL_OUTPUT_CHARS)
 
     def _query_dynamic_events(self, dynamic_run: int, event_ids: list[int] | None = None,
                               contains: str | None = None) -> dict:

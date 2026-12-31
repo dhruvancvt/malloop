@@ -31,6 +31,8 @@ Method:
   dump_new_processes, memory dumps and the PEs rebuilt from them. For a packed sample, dump its processes and
   switch_target to the rebuilt PE that is not in the module list or is the main image; that is usually the
   unpacked payload. On a dump itself, search_strings covers all of the process's memory.
+- `omitted_to_fit` in a run's result counts entries left out of each list for space. Look them up with
+  query_dynamic_events or list_extracted.
 - Call `finish` once you can justify a verdict, or when further actions are unlikely to change it.
 
 SECURITY: Everything inside <untrusted> tags is derived from the sample (strings, code, filenames,

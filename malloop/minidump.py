@@ -142,6 +142,8 @@ def _parse_pe(dump: _Dump, base: int) -> _Pe | None:
     size = dump.end_of_memory(base, size) - base
     if size <= (first_raw if raw_layout else first_va):
         return None  # only the headers were captured
+    if size < opt + opt_size + 40 * nsections:
+        return None  # headers that run past the image itself: malformed, and there would be nowhere to patch them
     pe = _Pe(base, opt, opt_size, magic == 0x20B, bool(flags & 0x2000), sections, size, raw_layout)
     if not code_size and not entry:
         pe.priority = NO_CODE
@@ -181,7 +183,10 @@ def _find(dump: _Dump) -> tuple[list[_Pe], int, bool]:
             if module and module.base != main and SYSTEM_DIR.match(module.name):
                 system += module.base == base
                 continue
-            pe = _parse_pe(dump, base)
+            try:
+                pe = _parse_pe(dump, base)
+            except (struct.error, ValueError, OverflowError):
+                pe = None  # one malformed header must not hide the other images
             if pe is None:
                 continue
             if module is None:
@@ -198,7 +203,7 @@ def _find(dump: _Dump) -> tuple[list[_Pe], int, bool]:
 
 def carve_pes(path: Path, dest: Path, budget) -> tuple[list[tuple[Path, str]], list[str]]:
     """Write the PEs found in the dump under `dest`, most interesting first. Raises MinidumpError if unreadable."""
-    out, notes = [], []
+    out, notes, failed = [], [], []
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         dump = _Dump(mm)
         if not dump.ranges:
@@ -207,15 +212,23 @@ def carve_pes(path: Path, dest: Path, budget) -> tuple[list[tuple[Path, str]], l
         found.sort(key=lambda pe: (pe.priority, pe.base))
         if found:
             dest.mkdir(parents=True, exist_ok=True)
-        for pe in found[:config.CARVE_MAX_PES]:
-            budget.charge(nbytes=pe.size, files=1)
-            target = dest / f"carved_{pe.base:#x}.{'dll' if pe.is_dll else 'exe'}"
-            target.write_bytes(_rebuild(dump, pe))
+        for pe in found:
+            if len(out) >= config.CARVE_MAX_PES:
+                break
+            try:
+                budget.charge(nbytes=pe.size, files=1)
+                target = dest / f"carved_{pe.base:#x}.{'dll' if pe.is_dll else 'exe'}"
+                target.write_bytes(_rebuild(dump, pe))
+            except Exception as e:  # malformed on purpose, or over budget: keep what was already recovered
+                failed.append(e)
+                continue
             out.append((target, pe.label))
     if out:
         notes.append("PEs were rebuilt from process memory: fine to analyze statically, but they may not run")
-    if len(found) > len(out):
-        notes.append(f"{len(found) - len(out)} more PE(s) in memory not carved (limit {config.CARVE_MAX_PES})")
+    if failed:
+        notes.append(f"{len(failed)} PE(s) could not be rebuilt; the first: {failed[0]}")
+    if left := len(found) - len(out) - len(failed):
+        notes.append(f"{left} more PE(s) in memory not carved (limit {config.CARVE_MAX_PES})")
     if system:
         notes.append(f"{system} system module(s) skipped")
     if stopped:

@@ -475,6 +475,8 @@ def test_dropped_files_and_dumps_become_targets(workspace):
 
     run_dir = report.parent
     nodes = json.loads((run_dir / "unpack.json").read_text())
+    for n in nodes:
+        assert n["children"] == [c["id"] for c in nodes if c["parent"] == n["id"]]  # each child listed once
     assert len(nodes) == 1 + len(new)
     assert all(run_dir.resolve() in Path(n["path"]).resolve().parents for n in nodes[1:])
     md = report.read_text(encoding="utf-8")
@@ -523,3 +525,45 @@ def test_host_filename_from_guest_path():
     assert safe_name("a/b:c*.ps1. ") == "b_c_.ps1"
     long = safe_name("x" * 500 + ".ps1")
     assert len(long) <= 100 and long.endswith(".ps1")
+
+
+def test_busy_run_keeps_every_section_within_the_output_limit(workspace):
+    class Busy(DroppingSandbox):
+        def detonate(self, sample, duration, args, network, out_dir, dump=False):
+            report = super().detonate(sample, duration, args, network, out_dir, dump)
+            report["sysmon_events"] = [
+                e for i in range(60) for e in (
+                    {"id": 1, "Image": "a.exe", "ParentImage": "b.exe", "CommandLine": f"{i} " + "c" * 3000},
+                    {"id": 11, "TargetFilename": f"C:\\{i}" + "f" * 200},
+                    {"id": 13, "TargetObject": f"HKCU\\{i}" + "r" * 200, "Details": "d" * 500},
+                    {"id": 8, "Image": "injector.exe", "SourceImage": "injector.exe", "TargetImage": f"victim{i}.exe"})]
+            report["pcap"] = {"dns_queries": [{"name": f"{i}.{'n' * 200}.example", "count": 1} for i in range(30)],
+                              "tcp_connect_attempts": [{"dst": f"203.0.113.{i}:443", "count": 1} for i in range(30)]}
+            return report
+
+    seen = {}
+
+    def finish(m):
+        seen["raw"], seen["run"] = m[-1]["content"][0]["content"], only_result(m)
+        return [tool("finish", verdict="benign", confidence=0.1, summary="s", evidence=[])]
+
+    client = ScriptedClient([
+        lambda m: [tool("run_dynamic", duration_seconds=30, network="none", hypothesis="h")], finish])
+    sample = workspace / "dropper.exe"
+    sample.write_bytes(MALFORMED_PE)
+    cli.analyze(sample, static_only=False, client=client, sandbox=Busy())
+
+    run = seen["run"]
+    assert "[truncated" not in seen["raw"]
+    for section in ("new_files", "processes_created", "files_created", "registry_set", "remote_threads_or_access"):
+        assert run[section], section
+    assert run["pcap"]["dns_queries"] and run["pcap"]["tcp_connect_attempts"][0]["dst"] == "203.0.113.0:443"
+    assert run["omitted_to_fit"]["processes_created"] > 0
+
+
+def test_fit_leaves_small_results_alone_and_terminates_on_hopeless_ones():
+    from malloop.tools import fit_output
+
+    small = {"a": [1, 2], "b": {"c": ["x"]}}
+    assert fit_output(small, 1000) == small
+    fit_output({"a": {str(i): i for i in range(1000)}}, 100)  # nothing to shrink: returns instead of looping

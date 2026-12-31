@@ -416,7 +416,7 @@ def extend_tree(nodes: list[dict], parent: str, files: list[tuple[Path, str, str
     """
     parent_node = next(n for n in nodes if n["id"] == parent)
     depth = parent_node["depth"] + 1
-    tree = _Tree(out_dir, budget, [Node(**n) for n in nodes], depth + config.UNPACK_MAX_DEPTH)
+    tree = _Tree(out_dir, budget, [Node(**{**n, "children": list(n["children"])}) for n in nodes], depth + config.UNPACK_MAX_DEPTH)
     for path, name, origin in files:
         try:
             node = tree.add(path, name, depth, parent, origin)

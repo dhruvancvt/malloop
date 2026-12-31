@@ -1,6 +1,7 @@
 """Sandbox backend interface. A backend controls the VM lifecycle; the guest agent does the in-VM work."""
 import contextlib
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -75,7 +76,30 @@ class Sandbox(ABC):
         return missed
 
     def _download(self, name: str, dest: Path, limit: int, deadline: float) -> tuple[int, str | None]:
-        """Returns the bytes kept and, if the file was not kept, why."""
+        """Returns the bytes kept and, if the file was not kept, why.
+
+        The transfer runs in its own thread because a guest that trickles bytes never trips a socket timeout, not
+        even while sending headers. A transfer that outlives the deadline is abandoned; it ends at the latest one
+        read timeout after the VM is powered off, and only ever touches its own .part file."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 0, "ran out of collection time"
+        part, cancelled, result = dest.with_name(dest.name + ".part"), threading.Event(), []
+        worker = threading.Thread(target=lambda: result.append(self._transfer(name, part, limit, cancelled)), daemon=True)
+        worker.start()
+        worker.join(remaining)
+        if worker.is_alive():
+            cancelled.set()
+            return 0, "ran out of collection time"
+        size, reason = result[0] if result else (0, "transfer failed")
+        if reason is None:
+            try:
+                part.replace(dest)
+            except OSError as e:
+                return 0, f"could not be saved: {type(e).__name__}"
+        return size, reason
+
+    def _transfer(self, name: str, dest: Path, limit: int, cancelled: threading.Event) -> tuple[int, str | None]:
         size, reason = 0, None
         try:
             # No redirects: they would let the guest send the host's request anywhere.
@@ -88,7 +112,7 @@ class Sandbox(ABC):
                         if size > limit:
                             reason = f"over the size limit ({limit} bytes left)"
                             break
-                        if time.monotonic() > deadline:
+                        if cancelled.is_set():
                             reason = "ran out of collection time"
                             break
                         f.write(block)

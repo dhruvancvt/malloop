@@ -6,7 +6,7 @@ from pathlib import Path
 import pefile
 import pytest
 
-from malloop import config
+from malloop import config, minidump
 from malloop.triage import search_file_strings, sniff_type, triage
 from malloop.unpack import pick_primary, unpack_tree
 
@@ -106,6 +106,24 @@ def test_oversized_image_claim_is_refused(tmp_path):
     struct.pack_into("<I", pe, 0x80 + 24 + 56, 0xF0000000)  # SizeOfImage
     _, children = carve(tmp_path, make_minidump([(0x400000, bytes(pe))]))
     assert children == []
+
+
+def test_malformed_pe_does_not_hide_the_others(tmp_path):
+    """A sample can plant a header whose section table runs past the end of its own image."""
+    bad = bytearray(mapped(make_pe()))
+    struct.pack_into("<I", bad, 0x80 + 24 + 56, 0x100)             # SizeOfImage: smaller than the headers
+    struct.pack_into("<I", bad, 0x80 + 24 + 240 + 12, 0x10)        # section VirtualAddress inside them
+    struct.pack_into("<I", bad, 0x80 + 24 + 240 + 20, 0x10)        # so it isn't taken for file layout
+    root, children = carve(tmp_path, make_minidump([(0x400000, bytes(bad)), (0x900000, mapped(make_pe()))]))
+    assert ["0x900000" in n["name"] for n in children] == [True]
+
+
+def test_failure_while_rebuilding_keeps_the_rest(tmp_path, monkeypatch):
+    real = minidump._rebuild
+    monkeypatch.setattr(minidump, "_rebuild", lambda d, pe: real(d, pe) if pe.base != 0x400000 else 1 / 0)
+    root, children = carve(tmp_path, make_minidump([(0x400000, mapped(make_pe())), (0x900000, mapped(make_pe()))]))
+    assert ["0x900000" in n["name"] for n in children] == [True]
+    assert any("1 PE(s) could not be rebuilt" in n for n in root["notes"])
 
 
 def _patched(dump: bytes, offset: int, value: bytes) -> bytes:

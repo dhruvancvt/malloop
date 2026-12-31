@@ -18,6 +18,9 @@ Method:
   second binaries, scripts, macro documents) when they could matter to the verdict.
 - For scripts and other text (PowerShell, JS, VBS, Python, batch, configs), read the content with read_file;
   search_strings only sees extracted string fragments.
+- When strings, YARA, capa or .NET metadata suggest a RAT, stealer or beacon, call extract_config. It is cheap and
+  a hit gives you the family, C2 and keys directly: put them in the `finish` IOCs. On a packed sample the config
+  is usually only visible in the unpacked payload, so an empty result there says little.
 - Form explicit hypotheses from the static evidence (capabilities, imports, strings, decompiled code).
 - Choose the cheapest action that can confirm or refute each hypothesis. Static tools are cheap;
   run_dynamic is expensive and budgeted, so use it when static evidence is exhausted, the sample is

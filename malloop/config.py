@@ -44,6 +44,10 @@ UNPACK_MAX_TOTAL_BYTES = int(_env("MALLOOP_UNPACK_MAX_TOTAL_BYTES", str(2 * 1024
 UNPACK_MAX_FILE_BYTES = int(_env("MALLOOP_UNPACK_MAX_FILE_BYTES", str(512 * 1024**2)))
 UNPACK_MAX_RATIO = int(_env("MALLOOP_UNPACK_MAX_RATIO", "250"))
 
+# Malware config extraction (extract_config): how much of a file to search, and for how long.
+CONFIG_MAX_BYTES = int(_env("MALLOOP_CONFIG_MAX_BYTES", str(512 * 1024**2)))
+CONFIG_MAX_SECONDS = int(_env("MALLOOP_CONFIG_MAX_SECONDS", "60"))
+
 # Sandbox
 SANDBOX_BACKEND = _env("MALLOOP_SANDBOX", "virtualbox")  # virtualbox | hyperv | none
 VM_NAME = _env("MALLOOP_VM_NAME", "malloop-win10")

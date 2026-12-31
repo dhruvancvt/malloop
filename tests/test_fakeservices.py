@@ -2,6 +2,7 @@
 import base64
 import http.client
 import json
+import os
 import smtplib
 import socket
 import ssl
@@ -48,7 +49,7 @@ def exchange(port: int, data: bytes) -> bytes:
         try:
             while chunk := s.recv(4096):
                 out += chunk
-        except ConnectionResetError:
+        except ConnectionError:  # Windows reports an abort where Linux reports a reset
             pass
         return out
 
@@ -114,6 +115,19 @@ def test_client_that_rejects_the_certificate_still_leaves_its_sni(version):
         settle(s)
     (rec,) = s.summary()["connections"]
     assert rec["tls"]["sni"] == "picky.example" and rec["tls"]["error"]
+
+
+def test_reset_right_after_the_handshake_is_reported_as_a_tls_error():
+    """What a rejecting client can look like when its alert is lost to the reset."""
+    with serve() as s:
+        port = start(s)
+        with socket.create_connection((IP, port), timeout=5) as raw:
+            t = insecure().wrap_socket(raw, server_hostname="gone.example")
+            t.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+            t.close()
+        settle(s)
+    (rec,) = s.summary()["connections"]
+    assert rec["tls"]["sni"] == "gone.example" and rec["tls"]["error"]
 
 
 def test_tls_without_cryptography_degrades(monkeypatch):

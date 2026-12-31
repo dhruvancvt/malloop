@@ -21,6 +21,7 @@ import ssl
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 MAX_ADDRESSES = 64
@@ -40,6 +41,8 @@ IDLE_SECONDS = 10.0
 RAW_IDLE_SECONDS = 3.0
 SMTP_GREETING_DELAY = 1.0      # how long an SMTP client gets to start implicit TLS before it is greeted
 CONNECTION_SECONDS = 60.0
+CLOSING_SECONDS = 0.5          # what open connections get to finish once the run is over
+WAIT_SLICE = 0.25
 
 _REQUEST_LINE = re.compile(rb"([A-Za-z]{3,20}) (\S+) HTTP/1\.([01])\r?\n")
 _HTTP_BODY = b"<html><body>OK</body></html>"
@@ -112,7 +115,8 @@ class _Conn:
         self.sock = sock
         self.buf = b""
         self.received = 0
-        self.deadline = time.monotonic() + CONNECTION_SECONDS
+        self.deadline = time.monotonic() + CONNECTION_SECONDS  # brought forward when the run ends
+        self.tls_started_at: int | None = None  # `received` when TLS began
 
     def _arm(self, idle: float) -> None:
         left = self.deadline - time.monotonic()
@@ -120,11 +124,22 @@ class _Conn:
             raise _Closed
         self.sock.settimeout(min(idle, left))
 
+    def _wait(self, op: Callable, idle: float):
+        """Run a resumable socket operation in short slices. On Windows nothing done to the socket from another
+        thread wakes a blocked recv, so this is what lets a connection notice that the run has ended."""
+        give_up = time.monotonic() + idle
+        while True:
+            self._arm(WAIT_SLICE)
+            try:
+                return op()
+            except TimeoutError:
+                if time.monotonic() >= give_up:
+                    raise
+
     def peek(self, idle: float) -> bytes:
         """The first byte without consuming it (a TLS handshake has to see it again), or b"" on silence."""
-        self._arm(idle)
         try:
-            data = self.sock.recv(1, socket.MSG_PEEK)
+            data = self._wait(lambda: self.sock.recv(1, socket.MSG_PEEK), idle)
         except TimeoutError:
             return b""
         if not data:
@@ -134,9 +149,8 @@ class _Conn:
     def fill(self, idle: float | None = None) -> None:
         if self.received >= MAX_CONN_BYTES:
             raise _Closed
-        self._arm(IDLE_SECONDS if idle is None else idle)
         try:
-            data = self.sock.recv(8192)  # small, so consuming the buffer line by line stays cheap
+            data = self._wait(lambda: self.sock.recv(8192), IDLE_SECONDS if idle is None else idle)  # small, so consuming the buffer line by line stays cheap
         except TimeoutError:
             raise _Closed from None
         if not data:
@@ -158,9 +172,10 @@ class _Conn:
 
     def start_tls(self, ctx: ssl.SSLContext) -> None:
         self._arm(IDLE_SECONDS)
+        self.tls_started_at = self.received
         self.buf = b""  # plaintext sent ahead of the handshake must not be read as if it came through TLS
         self.sock = ctx.wrap_socket(self.sock, server_side=True, do_handshake_on_connect=False)
-        self.sock.do_handshake()
+        self._wait(self.sock.do_handshake, IDLE_SECONDS)
 
 
 class FakeServices:
@@ -200,8 +215,7 @@ class FakeServices:
         with self._lock:
             active, threads = list(self._active), list(self._threads)
         for conn in active:
-            with contextlib.suppress(OSError):
-                conn.sock.shutdown(socket.SHUT_RDWR)
+            conn.deadline = min(conn.deadline, time.monotonic() + CLOSING_SECONDS)
         deadline = time.monotonic() + 5
         for t in threads:
             t.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -281,6 +295,9 @@ class FakeServices:
             record["error"] = f"{type(e).__name__}: {e}"
         finally:
             record["bytes_received"] = conn.received
+            if conn.tls_started_at == conn.received:
+                # A client that rejects the certificate may just reset the connection, losing its TLS alert.
+                record["tls"].setdefault("error", "the client sent nothing after the TLS handshake")
             with self._lock:
                 self._active.discard(conn)
             with contextlib.suppress(OSError):

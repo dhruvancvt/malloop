@@ -115,6 +115,10 @@ New-NetFirewallRule -DisplayName "malloop fake services" -Direction Inbound -Act
 1..254 | ForEach-Object { New-NetIPAddress -InterfaceIndex $if -IPAddress "192.0.2.$_" -PrefixLength 32 -SkipAsSource $true }
 ```
 
+If something on the host already uses one of the ports (IIS on 80, for example), the sample's connections go to
+that program instead, and `errors` in `dynamicN_raw.json` lists the port. Stop that program, or take the port out
+of the config and the allow rule and add it to the block rule.
+
 If you change the ports, change the firewall rules to match. To undo it, run
 `Get-NetIPAddress | Where-Object IPAddress -like "192.0.2.*" | Remove-NetIPAddress` and
 `Remove-NetFirewallRule -DisplayName "malloop sinkhole*","malloop fake services"`.

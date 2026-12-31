@@ -26,6 +26,7 @@ def short_timeouts(monkeypatch):
 
 def insecure() -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
     return ctx
 
@@ -104,7 +105,8 @@ def test_https_request_is_decrypted_and_sni_recorded():
 @pytest.mark.parametrize("version", [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3])
 def test_client_that_rejects_the_certificate_still_leaves_its_sni(version):
     ctx = ssl.create_default_context()
-    ctx.minimum_version = ctx.maximum_version = version
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = version
     with serve() as s:
         port = start(s)
         with socket.create_connection((IP, port), timeout=5) as raw, pytest.raises(ssl.SSLCertVerificationError):

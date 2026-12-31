@@ -237,8 +237,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self._json({"ok": True})
         if self.path.startswith("/artifact/"):
-            f = OUT_DIR / Path(self.path.split("/artifact/", 1)[1]).name
-            if not f.exists():
+            # Matched against what is there, so no path is ever built from the request.
+            wanted = Path(self.path.split("/artifact/", 1)[1]).name
+            f = next((p for p in OUT_DIR.glob("*") if p.name == wanted and p.is_file()), None)
+            if f is None:
                 return self.send_error(404)
             with f.open("rb") as src:  # streamed: full memory dumps can be hundreds of MB
                 self.send_response(200)

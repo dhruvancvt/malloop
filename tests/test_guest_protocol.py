@@ -162,7 +162,7 @@ def test_artifact_download_cannot_traverse(guest):
     (guest["work"] / "out").mkdir(exist_ok=True)
     (guest["work"] / "secret.txt").write_text("host secret")
     # Send raw paths so no client-side URL normalization hides the attempt.
-    for path in ("/artifact/../secret.txt", "/artifact/..%2Fsecret.txt", "/artifact/%2e%2e/secret.txt"):
+    for path in ("/artifact/..", "/artifact/../secret.txt", "/artifact/..%2Fsecret.txt", "/artifact/%2e%2e/secret.txt"):
         conn = http.client.HTTPConnection("127.0.0.1", guest["port"], timeout=5)
         conn.request("GET", path, headers={"X-Malloop-Token": TOKEN})
         resp = conn.getresponse()

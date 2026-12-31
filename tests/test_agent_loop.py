@@ -378,6 +378,29 @@ def test_capture_reaches_the_model_and_flags_a_silent_fake_dns():
     assert "pcap" not in summarize_dynamic(base) and "fake_dns" not in summarize_dynamic(base)
 
 
+def test_connections_that_never_reach_the_fake_services_are_flagged():
+    from malloop.tools import summarize_dynamic
+
+    pcap = {"tcp_connect_attempts": [{"dst": "192.0.2.9:80", "count": 3}]}
+    services = {"listening": ["192.0.2.9:80"], "connections": [], "dropped": 0}
+    base = {"sysmon_events": [], "pcap": pcap}
+    assert "firewall" in summarize_dynamic({**base, "fake_services": services})["fake_services_note"]
+    elsewhere = {**services, "listening": ["192.0.2.8:80"]}
+    assert "fake_services_note" not in summarize_dynamic({**base, "fake_services": elsewhere})
+
+
+def test_captured_requests_survive_the_output_clip():
+    from malloop.agent import _clip
+    from malloop.tools import summarize_dynamic
+
+    noise = [{"id": 13, "TargetObject": "HKLM\\" + "x" * 500, "Details": str(i)} for i in range(40)]
+    services = {"listening": ["192.0.2.9:80"], "dropped": 0, "connections": [
+        {"dst": "192.0.2.9:80", "via_dns": "c2.example", "protocol": "http", "requests": [
+            {"method": "GET", "target": "/gate", "url": "http://c2.example/gate", "headers": []}]}]}
+    clipped = _clip(summarize_dynamic({"sysmon_events": noise, "artifacts": [], "fake_services": services}))
+    assert "truncated" in clipped and "http://c2.example/gate" in clipped
+
+
 def test_crash_marks_the_run_failed_instead_of_leaving_it_live(workspace):
     class NoKeyClient:
         def __init__(self):

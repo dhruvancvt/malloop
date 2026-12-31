@@ -9,6 +9,7 @@ import requests
 
 from .. import config
 from ..fakedns import FakeDNS
+from ..fakeservices import FakeServices
 from ..pcap import summarize as summarize_pcap
 
 
@@ -52,17 +53,21 @@ class Sandbox(ABC):
     def detonate(self, sample: Path, duration: int, args: list[str], network: str, out_dir: Path,
                  dump: bool = False) -> dict:
         """Restore -> upload -> run -> collect -> power off. Returns the guest's telemetry report, plus a
-        summary of the captured traffic and, for `simulated` runs, of what the fake DNS was asked."""
+        summary of the captured traffic and, for `simulated` runs, of what the fake DNS was asked and what the
+        fake services were sent."""
         # Kept beside out_dir, not in it: artifact names come from the guest, so a sample could otherwise
         # drop a file with the same name and have it overwrite the host's own capture.
         pcap_path = out_dir.with_suffix(".pcap")
-        dns = FakeDNS(config.FAKEDNS_BIND, config.FAKEDNS_PORT) if network == "simulated" else None
+        dns = services = None
+        if network == "simulated":
+            services = FakeServices(config.FAKE_SERVICE_PORTS, config.FAKE_SMTP_PORTS)
+            dns = FakeDNS(config.FAKEDNS_BIND, config.FAKEDNS_PORT, on_answer=services.open_for)
         self.restore(capture=pcap_path)
         try:
             self.wait_for_guest()
             with sample.open("rb") as f:
                 self._guest("POST", "/sample", files={"file": (sample.name, f)}).raise_for_status()
-            with dns or contextlib.nullcontext():
+            with services or contextlib.nullcontext(), dns or contextlib.nullcontext():
                 resp = self._guest("POST", "/run", json={"duration": duration, "args": args, "network": network,
                                                          "dump": dump}, timeout=duration + 120)
             resp.raise_for_status()
@@ -78,6 +83,7 @@ class Sandbox(ABC):
                                             config.PCAP_MAX_PACKETS)
         if dns is not None:
             report["fake_dns"] = dns.summary()
+            report["fake_services"] = services.summary()
         return report
 
 

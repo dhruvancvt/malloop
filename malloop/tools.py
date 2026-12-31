@@ -6,6 +6,7 @@ from pathlib import Path
 
 from . import config
 from .evidence import Run
+from .fakeservices import summarize as summarize_services
 from .sandbox import Sandbox
 from .static_analysis import Ghidra, run_static
 from .triage import triage
@@ -85,8 +86,9 @@ TOOLS = [
             "registry and network telemetry, plus a `pcap` summary of the guest's traffic captured on the host. "
             "Expensive: consumes the dynamic time budget. network='none': nothing answers, so name lookups fail and "
             "only hardcoded-IP connection attempts appear. 'simulated': every DNS name resolves to a sinkhole address "
-            "in 192.0.2.0/24, so the sample goes on to connect and its targets and ports show up in the pcap "
-            "(connections never complete). Real internet is never available."
+            "in 192.0.2.0/24, so the sample goes on to connect and its targets and ports show up in the pcap. Fake HTTP, "
+            "TLS and SMTP services accept common ports there and `fake_services` lists what the sample sent (URLs, "
+            "headers, bodies, SMTP logins and mail). Hardcoded IPs never connect. Real internet is never available."
         ),
         "input_schema": {
             "type": "object",
@@ -153,6 +155,9 @@ def summarize_dynamic(report: dict) -> dict:
 
     return {
         "launch": report.get("launch"),
+        # Ahead of the bulky event lists, so the final clip can't cut off the captured requests.
+        **({"fake_services": summarize_services(report["fake_services"], config.FAKE_SERVICES_MAX_CHARS)}
+           if "fake_services" in report else {}),
         "event_counts_by_id": dict(by_id),
         "processes_created": [f'{e.get("ParentImage")} -> {e.get("CommandLine")}' for e in ev if e["id"] == 1][:40],
         "files_created": uniq({11}, "TargetFilename"),
@@ -172,6 +177,11 @@ def _network_capture(report: dict) -> dict:
     if sent_to_us and answered == []:
         out["fake_dns_note"] = ("The capture shows DNS queries but the fake DNS answered none of them. The host "
                                 "firewall is probably dropping inbound UDP 53 on the host-only adapter.")
+    services = report.get("fake_services") or {}
+    tried = {c["dst"] for c in (report.get("pcap") or {}).get("tcp_connect_attempts", [])}
+    if services.get("connections") == [] and tried & set(services.get("listening", [])):
+        out["fake_services_note"] = ("The capture shows connection attempts to the fake services but none arrived. The "
+                                     "host firewall is probably dropping them on the host-only adapter.")
     return out
 
 

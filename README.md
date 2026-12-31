@@ -83,6 +83,50 @@ for the length of the run. It answers every A query with a per-domain sinkhole a
 (TEST-NET-1), so the sample goes on to connect and its C2 ports show up in the capture. Hyper-V has no
 equivalent trace, so it doesn't capture.
 
+### Fake services
+
+`simulated` runs also accept those connections (`malloop/fakeservices.py`) and record what the sample sends.
+The agent gets a compact `fake_services` section, and the full records go to `runs/<id>/dynamicN_raw.json`.
+
+| Ports | What is recorded |
+|---|---|
+| 80, 443, 8000, 8080, 8443 | HTTP requests (URL, headers, body) with or without TLS, or the first bytes of any other protocol |
+| 25, 465, 587 | SMTP logins, senders, recipients and message data, including STARTTLS and implicit TLS |
+
+Change the ports with `MALLOOP_FAKE_SERVICE_PORTS` and `MALLOOP_FAKE_SMTP_PORTS`. Replies are canned and nothing
+is relayed. Listeners exist only during the run, and only on the sinkhole addresses of names the sample looked up.
+
+This needs a one-time setup on the host. Until it's done, runs work as before and `fake_services` says
+`skipped`. In an elevated PowerShell:
+
+```powershell
+$if = (Get-NetIPAddress -IPAddress 192.168.56.1).InterfaceIndex
+# 1. Block everything else on the sinkhole addresses FIRST. They belong to the host from step 3 on, so without
+#    this a sample opening \\evil.example\share could reach the host's own file sharing.
+$other = "1-24","26-79","81-442","444-464","466-586","588-7999","8001-8079","8081-8442","8444-65535"
+New-NetFirewallRule -DisplayName "malloop sinkhole block TCP" -Direction Inbound -Action Block `
+    -Protocol TCP -LocalAddress 192.0.2.0/24 -LocalPort $other
+New-NetFirewallRule -DisplayName "malloop sinkhole block UDP" -Direction Inbound -Action Block `
+    -Protocol UDP -LocalAddress 192.0.2.0/24
+# 2. Let only the guest reach the fake services.
+New-NetFirewallRule -DisplayName "malloop fake services" -Direction Inbound -Action Allow -Protocol TCP `
+    -LocalAddress 192.0.2.0/24 -RemoteAddress 192.168.56.10 -LocalPort 25,80,443,465,587,8000,8080,8443
+# 3. Give the host-only adapter the sinkhole addresses.
+1..254 | ForEach-Object { New-NetIPAddress -InterfaceIndex $if -IPAddress "192.0.2.$_" -PrefixLength 32 -SkipAsSource $true }
+```
+
+If something on the host already uses one of the ports (IIS on 80, for example), the sample's connections go to
+that program instead, and `errors` in `dynamicN_raw.json` lists the port. Stop that program, or take the port out
+of the config and the allow rule and add it to the block rule.
+
+If you change the ports, change the firewall rules to match. To undo it, run
+`Get-NetIPAddress | Where-Object IPAddress -like "192.0.2.*" | Remove-NetIPAddress` and
+`Remove-NetFirewallRule -DisplayName "malloop sinkhole*","malloop fake services"`.
+
+Limits: connections to hardcoded IP addresses still go nowhere. The TLS certificate is self-signed, so a sample
+that validates certificates gives up after the handshake, and only its SNI is recorded. If FakeNet-NG is
+installed in the guest it intercepts the traffic first, and these services see nothing.
+
 The guest's default gateway is the host, so **isolation depends on the host not forwarding**. Never enable
 IP routing or Internet Connection Sharing on the host-only adapter. Check with
 `Get-NetIPInterface -AddressFamily IPv4 | Where-Object Forwarding -eq Enabled`, which should print nothing.
@@ -321,7 +365,8 @@ The worker is stateless: each request writes the upload to a temp file, runs the
 `MALLOOP_SANDBOX`, `MALLOOP_VM_NAME`, `MALLOOP_VM_SNAPSHOT`, `MALLOOP_GUEST_URL`, `MALLOOP_GUEST_TOKEN`,
 `MALLOOP_STATIC_WORKER_URL`, `MALLOOP_STATIC_WORKER_TOKEN`, `MALLOOP_STATIC_WORKER_TIMEOUT`,
 `MALLOOP_VIEWER_HOST`, `MALLOOP_VIEWER_PORT`, `MALLOOP_PCAP_MAX_BYTES`, `MALLOOP_PCAP_MAX_PACKETS`,
-`MALLOOP_FAKEDNS_BIND`, `MALLOOP_FAKEDNS_PORT`,
+`MALLOOP_FAKEDNS_BIND`, `MALLOOP_FAKEDNS_PORT`, `MALLOOP_FAKE_SERVICE_PORTS`, `MALLOOP_FAKE_SMTP_PORTS`,
+`MALLOOP_FAKE_SERVICES_MAX_CHARS`,
 `GHIDRA_HEADLESS`, `CAPA_BIN`, `FLOSS_BIN`, `SEVEN_ZIP`, `VBOXMANAGE`, `MALLOOP_UNPACK_*`. See `malloop/config.py`.
 
 ## Safety notes

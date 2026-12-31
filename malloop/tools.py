@@ -159,7 +159,7 @@ def summarize_dynamic(report: dict) -> dict:
         "registry_set": [f'{e.get("TargetObject")} = {e.get("Details")}' for e in ev if e["id"] == 13][:40],
         "dns_queries": uniq({22}, "QueryName"),
         "network": sorted({f'{e.get("DestinationIp")}:{e.get("DestinationPort")}' for e in ev if e["id"] == 3})[:40],
-        "remote_threads_or_access": [f'{e.get("Image")} -> {e.get("TargetImage")}' for e in ev if e["id"] in (8, 10)][:30],
+        "remote_threads_or_access": [f'{e.get("SourceImage")} -> {e.get("TargetImage")}' for e in ev if e["id"] in (8, 10)][:30],
         "artifacts": report.get("artifacts", []),
         **_network_capture(report),
     }

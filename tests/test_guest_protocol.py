@@ -5,6 +5,7 @@ Only the VM lifecycle (restore/poweroff) and the actual sample execution (run_sa
 so nothing is ever executed.
 """
 import http.client
+import re
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -233,6 +234,28 @@ def test_drop_collection_is_bounded(drops, monkeypatch):
     # runnable types go first, so a flood of other files can't push the payload out
     assert [g["path"] for g in got] == [str(drops / "run.exe"), str(drops / "note1.txt")]
     assert {m["path"]: m["reason"].split(" ")[0] for m in missed} == {str(paths[2]): "larger", str(paths[1]): "file"}
+
+
+def test_created_folders_are_not_reported_as_missing_files(drops):
+    (drops / "newdir").mkdir()  # Sysmon logs folder creation as event 11 too
+    assert guest_agent.collect_drops([created(drops / "newdir")], "x.exe") == ([], [])
+
+
+def test_dump_survives_procdump_name_substitution(drops, monkeypatch):
+    """ProcDump replaces PID (any case) and other keywords in the output file name, as this stand-in does."""
+    requested = []
+
+    def procdump(cmd, **kw):
+        target = Path(cmd[-1])
+        requested.append(target.name)
+        name = re.sub("pid", cmd[-2], target.name, flags=re.I)
+        target.with_name(name).write_bytes(b"MDMP")
+
+    monkeypatch.setattr(guest_agent.shutil, "which", lambda name: name)
+    monkeypatch.setattr(guest_agent.subprocess, "run", procdump)
+    assert guest_agent.dump_process(1592) == {"artifacts": ["pid1592.dmp"]}
+    assert not re.search("PROCESSNAME|PID|EXCEPTIONCODE|YYMMDD|HHMMSS", requested[0], re.I)
+    assert [p.name for p in guest_agent.OUT_DIR.iterdir()] == ["pid1592.dmp"]
 
 
 def test_sample_processes_are_dumped_first():

@@ -111,6 +111,8 @@ def collect_drops(events: list[dict], sample: str) -> tuple[list[dict], list[dic
                 reason = f"file limit ({DROP_MAX_FILES}) reached"
             elif time.monotonic() > deadline:
                 reason = "ran out of collection time"
+            elif Path(path).is_dir():  # Sysmon logs folder creation as event 11 too
+                continue
             elif not Path(path).is_file():
                 reason = "no longer on disk"
             else:
@@ -212,8 +214,14 @@ def dump_process(pid: int) -> dict:
     if not procdump:
         return {"error": "procdump not installed in guest"}
     out = OUT_DIR / f"pid{pid}.dmp"
-    subprocess.run([procdump, "-accepteula", "-ma", str(pid), str(out)], timeout=180)
-    return {"artifacts": [out.name]} if out.exists() else {"error": "dump failed"}
+    # ProcDump replaces "PID" in the output name with the process id, ignoring case, so asking for pid1592.dmp
+    # writes 15921592.dmp. The host only accepts pid<digits>.dmp: dump under another name, then rename.
+    written = OUT_DIR / f"mem{pid}.dmp"
+    subprocess.run([procdump, "-accepteula", "-ma", str(pid), str(written)], timeout=180)
+    if not written.exists():
+        return {"error": "dump failed"}
+    written.replace(out)
+    return {"artifacts": [out.name]}
 
 
 class Handler(BaseHTTPRequestHandler):

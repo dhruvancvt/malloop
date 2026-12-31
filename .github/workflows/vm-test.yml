@@ -30,13 +30,15 @@ jobs:
         env: {REFS: "${{ matrix.refs }}"}
         run: |
           git config user.name vmtest && git config user.email vmtest@example.invalid
-          printf '%s merge=union\n' README.md requirements.txt tests/test_guest_protocol.py > .git/info/attributes
+          printf '%s merge=union\n' README.md requirements.txt malloop/tools.py tests/test_guest_protocol.py > .git/info/attributes
           git worktree add -q --detach old origin/main
           git worktree add -q --detach tree origin/main
           for r in $REFS; do git -C tree merge -q --no-edit "origin/claude/project-thread-$r"; done
           git -C tree log --oneline -8
           pip install -q -r tree/requirements.txt pytest
       - name: Unit tests on Windows
+        id: unit
+        continue-on-error: true
         working-directory: tree
         run: python -m pytest -q
       - name: Install Sysmon and build the harmless test programs
@@ -62,3 +64,6 @@ jobs:
         if: matrix.checks != ''
         env: {CHECKS: "${{ matrix.checks }}"}
         run: python vmtest/harness.py tree old $env:CHECKS.Split(' ')
+      - name: Unit test result
+        if: steps.unit.outcome == 'failure'
+        run: exit 1

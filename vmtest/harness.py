@@ -27,6 +27,9 @@ class ThisVM(Sandbox):
         self.guest, self.proc = guest, None
 
     def restore(self, capture=None):
+        # rundll32 can outlive a run (error dialog); a real snapshot restore would remove it.
+        subprocess.run(["taskkill", "/F", "/IM", "rundll32.exe"], capture_output=True)
+        time.sleep(1)
         for d in ("sample", "out"):
             shutil.rmtree(rf"C:\malloop\{d}", ignore_errors=True)
         self.proc = subprocess.Popen([sys.executable, str(self.guest / "malloop/guest/guest_agent.py"),

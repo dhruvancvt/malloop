@@ -108,8 +108,50 @@ def network():
     check("captured requests reach the agent's summary", "gate.php" in json.dumps(summarize_dynamic(report)), "")
 
 
+def drops():
+    shutil.rmtree(r"C:\Users\Public\malloop-test", ignore_errors=True)
+    sample = BIN / "dropper.exe"
+    ex, _ = executor(sample, ThisVM())
+    ex.nodes["n0"].update(type="pe", size=sample.stat().st_size, sha256="0" * 64, depth=0, parent=None, children=[],
+                          method=None, notes=[], origin=None)
+    began = time.time()
+    res = ex.execute("run_dynamic", {"duration_seconds": 15, "network": "none", "hypothesis": "vm test",
+                                     "dump_new_processes": True})
+    print(f"      took {time.time() - began:.0f}s; launch {res.get('launch')} error {res.get('error')} "
+          f"artifacts {res.get('artifacts')} missed {res.get('artifacts_not_collected')}", flush=True)
+    new = res.get("new_files", [])
+    for n in new:
+        print("     ", json.dumps(n)[:420], flush=True)
+
+    def named(end):
+        return next((n for n in ex.nodes.values() if n["name"].lower().endswith(end)), None)
+
+    dll_node, bat = named("stage2.dll"), named("child.bat")
+    check("dropped DLL collected intact", bool(dll_node) and Path(dll_node["path"]).read_bytes() == (BIN / "exports.dll").read_bytes(), dll_node)
+    check("dropped text file collected", bool(named("notes.txt")), named("notes.txt"))
+    check("child process's file is credited to the sample", bool(bat) and "not linked" not in bat["origin"], bat)
+    check("deleted file is reported as not collected", "deleted.tmp" in json.dumps(res.get("drops_not_collected", [])), res.get("drops_not_collected"))
+    dump = next((n for n in ex.nodes.values() if n["type"] == "minidump" and "dropper" in n["name"]), None)
+    check("the sample's real procdump file was collected", bool(dump), dump)
+    if not dump:
+        return
+    pes = [n for n in ex.nodes.values() if n["parent"] == dump["id"]]
+    hidden = [n for n in pes if "not in the module list" in n["name"]]
+    check("the PE hidden in memory was rebuilt", bool(hidden), [n["name"] for n in pes])
+    if hidden:
+        got = ex.execute("switch_target", {"node_id": hidden[0]["id"]})
+        check("the rebuilt PE parses, with its export", "StartW1" in json.dumps(got.get("triage", {})),
+              {"error": got.get("error"), "pe": got.get("triage", {}).get("pe")})
+        original = triage(BIN / "exports.dll", config.YARA_RULES_DIR)[0]["pe"].get("imports")
+        check("the rebuilt PE has the original's imports", got.get("triage", {}).get("pe", {}).get("imports") == original, "")
+    ex.execute("switch_target", {"node_id": dump["id"]})
+    began = time.time()
+    found = ex.execute("search_strings", {"pattern": "malloop-only-in-memory"})
+    check(f"a string that exists only in memory is found ({time.time() - began:.0f}s)", bool(found.get("matches")), found)
+
+
 for c in sys.argv[3:]:
     print(f"== {c}", flush=True)
-    {"injection": injection, "dll": dll, "network": network}[c]()
+    {"injection": injection, "dll": dll, "network": network, "drops": drops}[c]()
 print(f"{len(failures)} failed: {failures}")
 sys.exit(bool(failures))

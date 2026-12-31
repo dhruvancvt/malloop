@@ -13,11 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: "main (bug expected)", refs: "", checks: injection}
-          - {name: "PR 36 injection", refs: "h7xdgb", checks: injection}
-          - {name: "PR 37 dll exports", refs: "ykzp2a", checks: dll}
           - {name: "PR 35 fake services", refs: "7qs499", checks: network}
-          - {name: "PR 38 config extraction", refs: "uuab6a", checks: ""}
+          - {name: "PR 39 drops and dumps", refs: "sppcxk", checks: drops}
           - {name: "all four together", refs: "h7xdgb ykzp2a 7qs499 uuab6a", checks: "injection dll network"}
     name: ${{ matrix.name }}
     steps:
@@ -55,6 +52,11 @@ jobs:
           gcc -O1 -o C:\vmtest\victim.exe vmtest/victim.c
           gcc -O1 -o C:\vmtest\injector.exe vmtest/injector.c
           gcc -O1 -shared -o C:\vmtest\exports.dll vmtest/exports.c vmtest/exports.def
+          gcc -O1 -o C:\vmtest\dropper.exe vmtest/dropper.c
+          Invoke-WebRequest https://download.sysinternals.com/files/Procdump.zip -OutFile C:\sysmon\p.zip
+          Expand-Archive C:\sysmon\p.zip C:\procdump
+          if ((Get-AuthenticodeSignature C:\procdump\procdump64.exe).Status -ne 'Valid') { throw 'bad procdump signature' }
+          'C:\procdump' | Out-File -Append $env:GITHUB_PATH
           Copy-Item vmtest\network.ps1 C:\vmtest\
           (Get-CimInstance Win32_ComputerSystem | Format-List Manufacturer, Model | Out-String) + (Get-CimInstance Win32_OperatingSystem).Caption
       - name: Fake services host setup from the README

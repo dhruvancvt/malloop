@@ -195,7 +195,7 @@ def test_asyncrat_published_ciphertext(tmp_path):
 
 def test_obfuscated_field_names_still_give_c2(tmp_path):
     cfg = only(tmp_path, async_sample(rename=lambda n: "\u0001" + n[::-1]))
-    assert "c2.example.com:6606" in cfg["c2"]
+    assert cfg["c2"] == ["c2.example.com:6606", "c2.example.com:7707", "198.51.100.7:6606", "198.51.100.7:7707"]
     assert cfg["c2_guessed"] is True
     assert "campaign" not in cfg  # can't tell which value is the campaign, so it isn't guessed
     assert "winter-campaign" in cfg["settings"].values()

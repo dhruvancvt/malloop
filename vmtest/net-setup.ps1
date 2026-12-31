@@ -1,8 +1,14 @@
-# The README's own "Fake services" commands, with the loopback adapter standing in for the host-only one.
+# The README's own "Fake services" commands, with another static adapter on the VM standing in for the host-only one.
 $ErrorActionPreference = 'Stop'
-$lo = (Get-NetIPInterface -AddressFamily IPv4 | Where-Object InterfaceAlias -like 'Loopback*').InterfaceIndex
-Set-NetIPInterface -InterfaceIndex $lo -AddressFamily IPv4 -Dhcp Disabled
-New-NetIPAddress -InterfaceIndex $lo -IPAddress 192.168.56.1 -PrefixLength 24 | Out-Null
+Get-NetIPInterface -AddressFamily IPv4 | Format-Table InterfaceIndex, InterfaceAlias, Dhcp | Out-String
+$if0 = Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -like 'vEthernet*' -and $_.Dhcp -eq 'Disabled' } | Select-Object -First 1
+if (-not $if0) {
+  # The loopback adapter has a fixed DHCP flag, which persistent addresses refuse. Temporary ones work.
+  $if0 = Get-NetIPInterface -AddressFamily IPv4 | Where-Object InterfaceAlias -like 'Loopback*'
+  $PSDefaultParameterValues['New-NetIPAddress:PolicyStore'] = 'ActiveStore'
+}
+"using $($if0.InterfaceAlias)"
+New-NetIPAddress -InterfaceIndex $if0.InterfaceIndex -IPAddress 192.168.56.1 -PrefixLength 24 | Out-Null
 $readme = Get-Content -Raw tree/README.md
 $block = [regex]::Match($readme, '(?s)```powershell\r?\n(\$if = \(Get-NetIPAddress -IPAddress 192\.168\.56\.1\).*?)```').Groups[1].Value
 if (-not $block) { throw 'README block not found' }

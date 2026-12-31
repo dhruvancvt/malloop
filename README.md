@@ -11,7 +11,7 @@ sample ─▶ recursive unpack (zip, dmg, 7z/rar with 7-Zip)
 ```
 
 The agent never gets a shell. It can only call the actions in `malloop/tools.py`
-(decompile, xrefs, string search, list/switch extracted files, detonate, query telemetry, finish). Each call is validated,
+(decompile, xrefs, string search, config extraction, list/switch extracted files, detonate, query telemetry, finish). Each call is validated,
 budgeted and logged to `runs/<id>/trace.jsonl`.
 
 ## Layout
@@ -24,6 +24,7 @@ budgeted and logged to `runs/<id>/trace.jsonl`.
 | `ghidra_scripts/` | Ghidra post-scripts: overview, decompile, xrefs |
 | `malloop/static_worker.py` | Host client for the REMnux static worker (capa/FLOSS over host-only net) |
 | `malloop/worker/worker_agent.py` | Runs inside the REMnux VM: receives a file, runs capa/FLOSS, returns JSON |
+| `malloop/config_extract.py` | Finds and decrypts the embedded config of known malware families |
 | `malloop/tools.py` | Agent tool catalog + deterministic executor |
 | `malloop/agent.py` | Claude tool-use loop with iteration and dynamic-time budgets |
 | `malloop/sandbox/` | VM lifecycle backends (VirtualBox, Hyper-V) |
@@ -111,6 +112,23 @@ Without 7-Zip, DMGs lose filenames and non-Mach-O files, and LZFSE-compressed DM
 ```bash
 winget install 7zip.7zip
 ```
+
+## Config extraction
+
+The agent's `extract_config` tool looks for the embedded configuration of known families in the current target, or in
+any other extracted file, and returns the C2 addresses, keys, campaign id and mutex it finds.
+
+| Family | What proves a match |
+|---|---|
+| Cobalt Strike | The whole settings table parses. Any single-byte XOR key up to 16 MB, the default keys above that. |
+| AsyncRAT, DcRat, VenomRAT, Quasar 1.4 | The HMAC on the encrypted settings verifies |
+| XWorm | At least three settings decrypt with valid padding under a key made from the mutex |
+| RedLine | A value decrypts to `host:port` |
+| Remcos | The `SETTINGS` resource decrypts to a `host:port` list |
+
+It searches raw bytes, so memory dumps work as well as executables. It can't see a config that is still packed, or
+one a running Beacon has already parsed and wiped. Forks that keep a family's salt are reported under that family's
+name. The search is limited by `MALLOOP_CONFIG_MAX_BYTES` (512 MB) and `MALLOOP_CONFIG_MAX_SECONDS` (60).
 
 ## Installing Ghidra
 
@@ -322,6 +340,7 @@ The worker is stateless: each request writes the upload to a temp file, runs the
 `MALLOOP_STATIC_WORKER_URL`, `MALLOOP_STATIC_WORKER_TOKEN`, `MALLOOP_STATIC_WORKER_TIMEOUT`,
 `MALLOOP_VIEWER_HOST`, `MALLOOP_VIEWER_PORT`, `MALLOOP_PCAP_MAX_BYTES`, `MALLOOP_PCAP_MAX_PACKETS`,
 `MALLOOP_FAKEDNS_BIND`, `MALLOOP_FAKEDNS_PORT`,
+`MALLOOP_CONFIG_MAX_BYTES`, `MALLOOP_CONFIG_MAX_SECONDS`,
 `GHIDRA_HEADLESS`, `CAPA_BIN`, `FLOSS_BIN`, `SEVEN_ZIP`, `VBOXMANAGE`, `MALLOOP_UNPACK_*`. See `malloop/config.py`.
 
 ## Safety notes
@@ -334,7 +353,7 @@ The worker is stateless: each request writes the upload to a temp file, runs the
 
 - More unpackers: MSI, PKG (xar), installers (NSIS/Inno), UPX
 - macOS and Linux guests (ESF / eBPF telemetry)
-- Config extractors (e.g. CAPE's) exposed as an `extract_config` tool
+- More `extract_config` families
 - Replay mode: re-run a `trace.jsonl` without the model
 
 ## License

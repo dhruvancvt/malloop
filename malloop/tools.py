@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import config
+from .config_extract import extract_configs
 from .evidence import Run
 from .sandbox import Sandbox
 from .static_analysis import Ghidra, run_static
@@ -77,6 +78,17 @@ TOOLS = [
         "name": "switch_target",
         "description": "Make a different extracted file the current analysis target: runs triage + full static analysis on it and points decompile/xrefs/search_strings/run_dynamic at it.",
         "input_schema": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"]},
+    },
+    {
+        "name": "extract_config",
+        "description": (
+            "Search a file for the embedded configuration of known malware families and decrypt it: C2 addresses, keys, "
+            "campaign/botnet ids, mutexes. Covers Cobalt Strike, Remcos, AsyncRAT, DcRat, VenomRAT, Quasar, XWorm and "
+            "RedLine. Searches the raw bytes, so it works on unpacked payloads and memory dumps as well as on "
+            "executables. Cheap. Reads the current target unless node_id names another extracted file. An empty "
+            "result means nothing recognised, not that the file is clean."
+        ),
+        "input_schema": {"type": "object", "properties": {"node_id": {"type": "string"}}},
     },
     {
         "name": "run_dynamic",
@@ -260,6 +272,12 @@ class ToolExecutor:
             result.update(encoding="hex", content=_hexdump(data, offset))
         result.update(returned_bytes=len(data), eof=offset + len(data) >= size)
         return result
+
+    def _extract_config(self, node_id: str | None = None) -> dict:
+        node = self.target if node_id is None else self.nodes.get(node_id)
+        if node is None:
+            return {"error": f"unknown node {node_id}"}
+        return {"target": node["id"], "name": node["name"], **extract_configs(Path(node["path"]))}
 
     def _run_dynamic(self, duration_seconds: int, network: str, hypothesis: str,
                      args: list[str] | None = None, dump_new_processes: bool = False) -> dict:

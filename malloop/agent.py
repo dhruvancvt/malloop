@@ -22,6 +22,9 @@ Method:
 - Choose the cheapest action that can confirm or refute each hypothesis. Static tools are cheap;
   run_dynamic is expensive and budgeted, so use it when static evidence is exhausted, the sample is
   packed/obfuscated, or behavior must be confirmed.
+- For a DLL, a plain run_dynamic only loads it, so only DllMain runs. When the payload may sit behind an
+  export (see `exports`), pass that export's name or #ordinal as run_dynamic's `export`. Decompile
+  candidates first where you can, to pick the right one and the arguments it expects.
 - If a dynamic run shows little activity, consider why (anti-VM checks, needs arguments, network
   dependency, delayed execution) and check the code before re-running with changed parameters.
 - A run's `pcap` section is the guest's traffic seen on the wire, independent of Sysmon. Addresses in

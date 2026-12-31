@@ -47,13 +47,14 @@ def guest(tmp_path, monkeypatch):
     monkeypatch.setitem(guest_agent.state, "sample", None)
     seen = {}
 
-    def fake_run_sample(duration, args, network, dump=False):
+    def fake_run_sample(duration, args, network, dump=False, export=None):
         sample = guest_agent.state["sample"]
-        seen.update(sample=sample, data=sample.read_bytes(), duration=duration, args=args, network=network, dump=dump)
+        seen.update(sample=sample, data=sample.read_bytes(), duration=duration, args=args, network=network, dump=dump,
+                    export=export)
         guest_agent.OUT_DIR.mkdir(parents=True, exist_ok=True)
         (guest_agent.OUT_DIR / "sysmon.json").write_text('[{"id": 22, "QueryName": "evil.example.xyz"}]')
         (guest_agent.OUT_DIR / "screen.png").write_bytes(b"\x89PNG fake")
-        return {"launch": {"pid": 1}, "sysmon_events": [{"id": 22, "QueryName": "evil.example.xyz"}],
+        return {"launch": {"pid": 1, "export": export}, "sysmon_events": [{"id": 22, "QueryName": "evil.example.xyz"}],
                 "artifacts": ["sysmon.json", "screen.png"]}
 
     monkeypatch.setattr(guest_agent, "run_sample", fake_run_sample)
@@ -103,7 +104,7 @@ def test_no_fake_dns_without_simulated_network(guest, tmp_path):
 
 def test_guest_artifact_cannot_overwrite_host_capture(guest, tmp_path, monkeypatch):
     """Artifact names come from the guest. One named like the capture must land inside out_dir, never on it."""
-    def run_sample(duration, args, network, dump=False):
+    def run_sample(duration, args, network, dump=False, export=None):
         guest_agent.OUT_DIR.mkdir(parents=True, exist_ok=True)
         (guest_agent.OUT_DIR / "out.pcap").write_bytes(b"forged by the sample")
         return {"artifacts": ["out.pcap", "../out.pcap"]}
@@ -167,3 +168,43 @@ def test_artifact_download_cannot_traverse(guest):
         conn.close()
         assert resp.status == 404, path
         assert b"host secret" not in body
+
+
+def test_export_reaches_the_guest(guest, tmp_path):
+    sample = tmp_path / "x.dll"
+    sample.write_bytes(b"MZ")
+    (tmp_path / "out").mkdir()
+    report = RecordingVM().detonate(sample, 15, [], "none", tmp_path / "out", export="StartW")
+    assert guest["seen"]["export"] == "StartW" and "export_note" not in report
+
+
+def test_guest_that_ignores_the_export_is_flagged(guest, tmp_path, monkeypatch):
+    """The guest agent is baked into the VM snapshot, so an old one can be paired with a newer host."""
+    monkeypatch.setattr(guest_agent, "run_sample", lambda *a, **kw: {"launch": {"pid": 1}, "artifacts": []})
+    sample = tmp_path / "x.dll"
+    sample.write_bytes(b"MZ")
+    (tmp_path / "out").mkdir()
+    report = RecordingVM().detonate(sample, 15, [], "none", tmp_path / "out", export="StartW")
+    assert "StartW was not called" in report["export_note"]
+    assert "export_note" not in RecordingVM().detonate(sample, 15, [], "none", tmp_path / "out")
+
+
+def test_launch_command(tmp_path):
+    dll = tmp_path / "my sample.dll"
+    # rundll32 parses its own command line: only the path may be quoted, never "path,Export" as a whole
+    assert guest_agent.launch_command(dll, ["a b", "c"], "StartW") == f'rundll32.exe "{dll}",StartW "a b" c'
+    assert guest_agent.launch_command(dll, [], "#2") == f'rundll32.exe "{dll}",#2'
+    assert guest_agent.launch_command(dll, [], None) == f'rundll32.exe "{dll}",DllMain'
+    exe = tmp_path / "x.exe"
+    assert guest_agent.launch_command(exe, ["-i"], None) == [str(exe), "-i"]
+
+
+def test_launch_command_for_a_dll_without_an_extension(tmp_path):
+    """Samples are often named by hash. LoadLibrary would look for `<hash>.dll`, so give it that file."""
+    sample = tmp_path / "0123abcd"
+    sample.write_bytes(b"MZ")
+    copy = tmp_path / "0123abcd.dll"
+    assert guest_agent.launch_command(sample, [], "StartW") == f'rundll32.exe "{copy}",StartW'
+    assert copy.read_bytes() == b"MZ"
+    ocx = tmp_path / "x.ocx"
+    assert guest_agent.launch_command(ocx, [], "StartW") == f'rundll32.exe "{ocx}",StartW'

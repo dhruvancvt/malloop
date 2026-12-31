@@ -61,7 +61,25 @@ def sysmon_events(since_iso: str) -> list[dict]:
     return parsed
 
 
-def run_sample(duration: int, args: list[str], network: str, dump: bool = False) -> dict:
+def launch_command(sample: Path, args: list[str], export: str | None) -> list[str] | str:
+    """How to start the sample. `export` makes it a DLL whatever its extension; the host has checked it is one."""
+    ext = sample.suffix.lower()
+    if export or ext == ".dll":
+        if not ext:
+            # LoadLibrary appends .dll to a name without an extension, and samples are often named by hash.
+            sample = Path(shutil.copyfile(sample, sample.with_name(sample.name + ".dll")))
+        # A string, not a list: rundll32 parses its own command line and needs `"path",Export`, but Popen would
+        # quote the whole argument when the path contains a space.
+        return f'rundll32.exe "{sample}",{export or "DllMain"} {subprocess.list2cmdline(args)}'.rstrip()
+    launcher = {
+        ".ps1": ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(sample)],
+        ".js": ["wscript.exe", str(sample)], ".vbs": ["wscript.exe", str(sample)],
+        ".msi": ["msiexec", "/i", str(sample), "/qn"],
+    }.get(ext, [str(sample)])
+    return launcher + list(args)
+
+
+def run_sample(duration: int, args: list[str], network: str, dump: bool = False, export: str | None = None) -> dict:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     sample = state["sample"]
     if not sample:
@@ -80,18 +98,14 @@ def run_sample(duration: int, args: list[str], network: str, dump: bool = False)
 
     before = snapshot_processes()
     start_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
-    ext = sample.suffix.lower()
-    launcher = {
-        ".dll": ["rundll32.exe", f"{sample},DllMain"],
-        ".ps1": ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(sample)],
-        ".js": ["wscript.exe", str(sample)], ".vbs": ["wscript.exe", str(sample)],
-        ".msi": ["msiexec", "/i", str(sample), "/qn"],
-    }.get(ext, [str(sample)])
+    # `export` is echoed so the host can tell it was honoured: this file is baked into the VM snapshot and may be older.
+    launch = {"export": export} if export else {}
     try:
-        proc = subprocess.Popen(launcher + list(args), cwd=str(SAMPLE_DIR))
-        launch = {"pid": proc.pid, "cmd": launcher + list(args)}
+        cmd = launch_command(sample, args, export)
+        proc = subprocess.Popen(cmd, cwd=str(SAMPLE_DIR))
+        launch.update(pid=proc.pid, cmd=cmd)
     except OSError as e:
-        launch = {"error": str(e)}
+        launch["error"] = str(e)
 
     time.sleep(duration)
     after = snapshot_processes()
@@ -181,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
         req = json.loads(body or b"{}")
         if self.path == "/run":
             return self._json(run_sample(int(req["duration"]), req.get("args", []), req.get("network", "none"),
-                                             bool(req.get("dump", False))))
+                                         bool(req.get("dump", False)), req.get("export")))
         self.send_error(404)
 
 

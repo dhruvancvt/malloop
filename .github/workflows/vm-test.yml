@@ -13,7 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: "PR 39 drops and dumps", refs: "sppcxk", checks: drops}
+          - {name: "PR 35 fake services", refs: "7qs499", checks: network, repeat: 10}
+          - {name: "all four together", refs: "h7xdgb ykzp2a 7qs499 uuab6a", checks: "injection dll network"}
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -36,8 +37,15 @@ jobs:
         continue-on-error: true
         working-directory: tree
         run: python -m pytest -q
+      - name: Repeat the timing-dependent tests
+        if: matrix.repeat
+        shell: bash
+        working-directory: tree
+        run: |
+          for i in $(seq ${{ matrix.repeat }}); do python -m pytest -q --tb=short tests/test_fakeservices.py || bad=1; done
+          exit ${bad:-0}
       - name: Install Sysmon and build the harmless test programs
-        if: matrix.checks != ''
+        if: ${{ !cancelled() && matrix.checks != '' }}
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force C:\vmtest, C:\sysmon | Out-Null
@@ -58,10 +66,10 @@ jobs:
           Copy-Item vmtest\network.ps1 C:\vmtest\
           (Get-CimInstance Win32_ComputerSystem | Format-List Manufacturer, Model | Out-String) + (Get-CimInstance Win32_OperatingSystem).Caption
       - name: Fake services host setup from the README
-        if: contains(matrix.checks, 'network')
+        if: ${{ !cancelled() && contains(matrix.checks, 'network') }}
         run: ./vmtest/net-setup.ps1
       - name: Detonate
-        if: matrix.checks != ''
+        if: ${{ !cancelled() && matrix.checks != '' }}
         env: {CHECKS: "${{ matrix.checks }}"}
         run: python vmtest/harness.py tree old $env:CHECKS.Split(' ')
       - name: Unit test result

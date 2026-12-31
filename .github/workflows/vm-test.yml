@@ -1,0 +1,64 @@
+name: VM test
+# Runs malloop's guest agent on a disposable Windows VM with real Sysmon and harmless test programs.
+on:
+  push:
+    branches: [claude/project-thread-3dbn6k]
+permissions:
+  contents: read
+jobs:
+  windows-vm:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "main (bug expected)", refs: "", checks: injection}
+          - {name: "PR 36 injection", refs: "h7xdgb", checks: injection}
+          - {name: "PR 37 dll exports", refs: "ykzp2a", checks: dll}
+          - {name: "PR 35 fake services", refs: "7qs499", checks: network}
+          - {name: "PR 38 config extraction", refs: "uuab6a", checks: ""}
+          - {name: "all four together", refs: "h7xdgb ykzp2a 7qs499 uuab6a", checks: "injection dll network"}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: actions/setup-python@v7
+        with: {python-version: "3.12"}
+      - name: Assemble the code under test
+        shell: bash
+        env: {REFS: "${{ matrix.refs }}"}
+        run: |
+          git config user.name vmtest && git config user.email vmtest@example.invalid
+          printf '%s merge=union\n' README.md requirements.txt tests/test_guest_protocol.py > .git/info/attributes
+          git worktree add -q --detach old origin/main
+          git worktree add -q --detach tree origin/main
+          for r in $REFS; do git -C tree merge -q --no-edit "origin/claude/project-thread-$r"; done
+          git -C tree log --oneline -8
+          pip install -q -r tree/requirements.txt pytest
+      - name: Unit tests on Windows
+        working-directory: tree
+        run: python -m pytest -q
+      - name: Install Sysmon and build the harmless test programs
+        if: matrix.checks != ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force C:\vmtest, C:\sysmon | Out-Null
+          Invoke-WebRequest https://download.sysinternals.com/files/Sysmon.zip -OutFile C:\sysmon\s.zip
+          Expand-Archive C:\sysmon\s.zip C:\sysmon
+          $sig = Get-AuthenticodeSignature C:\sysmon\Sysmon64.exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*Microsoft*') { throw 'bad Sysmon signature' }
+          C:\sysmon\Sysmon64.exe -accepteula -i vmtest\sysmon.xml 2>&1 | Select-Object -Last 4
+          Get-Service Sysmon64
+          gcc -O1 -o C:\vmtest\victim.exe vmtest/victim.c
+          gcc -O1 -o C:\vmtest\injector.exe vmtest/injector.c
+          gcc -O1 -shared -o C:\vmtest\exports.dll vmtest/exports.c vmtest/exports.def
+          Copy-Item vmtest\network.ps1 C:\vmtest\
+          (Get-CimInstance Win32_ComputerSystem | Format-List Manufacturer, Model | Out-String) + (Get-CimInstance Win32_OperatingSystem).Caption
+      - name: Fake services host setup from the README
+        if: contains(matrix.checks, 'network')
+        run: ./vmtest/net-setup.ps1
+      - name: Detonate
+        if: matrix.checks != ''
+        env: {CHECKS: "${{ matrix.checks }}"}
+        run: python vmtest/harness.py tree old $env:CHECKS.Split(' ')

@@ -1,0 +1,4 @@
+EXPORTS
+  StartW1 @1
+  Hidden @7 NONAME
+  "odd-name" = Odd @9

@@ -1,0 +1,9 @@
+<Sysmon schemaversion="4.50">
+  <EventFiltering>
+    <RuleGroup groupRelation="or"><ProcessCreate onmatch="exclude"/></RuleGroup>
+    <RuleGroup groupRelation="or"><FileCreate onmatch="include"><TargetFilename condition="contains">malloop</TargetFilename></FileCreate></RuleGroup>
+    <RuleGroup groupRelation="or"><CreateRemoteThread onmatch="exclude"/></RuleGroup>
+    <RuleGroup groupRelation="or"><ProcessAccess onmatch="include"><TargetImage condition="end with">victim.exe</TargetImage></ProcessAccess></RuleGroup>
+    <RuleGroup groupRelation="or"><DnsQuery onmatch="exclude"/></RuleGroup>
+  </EventFiltering>
+</Sysmon>

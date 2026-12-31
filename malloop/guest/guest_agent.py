@@ -56,8 +56,8 @@ def sysmon_events(since_iso: str) -> list[dict]:
                 fields[k.strip()] = v.strip()
         parsed.append({"id": e.get("Id"), **{k: fields[k] for k in (
             "Image", "CommandLine", "ParentImage", "TargetFilename", "TargetObject", "Details",
-            "DestinationIp", "DestinationPort", "DestinationHostname", "QueryName", "TargetImage",
-            "ImageLoaded") if k in fields}})
+            "DestinationIp", "DestinationPort", "DestinationHostname", "QueryName", "SourceImage",
+            "TargetImage", "ImageLoaded") if k in fields}})
     return parsed
 
 

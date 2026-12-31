@@ -5,6 +5,7 @@ Only the VM lifecycle (restore/poweroff) and the actual sample execution (run_sa
 so nothing is ever executed.
 """
 import http.client
+import json
 import threading
 from http.server import ThreadingHTTPServer
 
@@ -15,6 +16,7 @@ from test_pcap import build_pcap, dns_frame
 from malloop import config
 from malloop.guest import guest_agent
 from malloop.sandbox.base import Sandbox
+from malloop.tools import summarize_dynamic
 
 TOKEN = "test-token-123"
 # Bytes that would trip naive multipart parsing: CRLFs, blank lines, and a fake boundary marker.
@@ -167,3 +169,22 @@ def test_artifact_download_cannot_traverse(guest):
         conn.close()
         assert resp.status == 404, path
         assert b"host secret" not in body
+
+
+def test_injection_events_name_the_injecting_process(monkeypatch):
+    """Sysmon events 8 and 10 have SourceImage/TargetImage and no Image field."""
+    remote_thread = ("CreateRemoteThread detected:\r\nRuleName: -\r\nUtcTime: 2026-01-01 00:00:00.000\r\n"
+                     "SourceProcessId: 4242\r\nSourceImage: C:\\malloop\\sample\\dropper.exe\r\n"
+                     "TargetProcessId: 612\r\nTargetImage: C:\\Windows\\explorer.exe\r\nNewThreadId: 99")
+    process_access = ("Process accessed:\r\nRuleName: -\r\nSourceProcessId: 4242\r\n"
+                      "SourceImage: C:\\malloop\\sample\\dropper.exe\r\nTargetProcessId: 700\r\n"
+                      "TargetImage: C:\\Windows\\System32\\lsass.exe\r\nGrantedAccess: 0x1FFFFF")
+    raw = json.dumps([{"Id": 8, "Message": remote_thread}, {"Id": 10, "Message": process_access}])
+    monkeypatch.setattr(guest_agent, "ps", lambda script, timeout=120: raw)
+
+    summary = summarize_dynamic({"sysmon_events": guest_agent.sysmon_events("2026-01-01T00:00:00")})
+
+    assert summary["remote_threads_or_access"] == [
+        "C:\\malloop\\sample\\dropper.exe -> C:\\Windows\\explorer.exe",
+        "C:\\malloop\\sample\\dropper.exe -> C:\\Windows\\System32\\lsass.exe",
+    ]

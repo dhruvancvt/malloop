@@ -40,6 +40,9 @@ CI runs `lint`, `test` and `sample-guard` on every PR. All three are required to
 - **Budgets are enforced in code, not only in the prompt.** These are the iteration count, total dynamic seconds and tool output size.
 - **Parsing attacker input must be bounded and path-safe.** Use the `Budget` and `_safe_join` patterns in `unpack.py`.
   Count bytes as they're written rather than trusting headers. Never follow or create symlinks.
+- **The guest is untrusted too.** A sample may control the VM, so names, paths, counts and sizes in the guest's report
+  are attacker input. Collect artifacts through `Sandbox._collect` and never build a host path from a guest path
+  without `safe_name()`.
 - **Missing optional tools degrade gracefully.** Ghidra, capa, FLOSS, 7-Zip and VirtualBox return `{"skipped": ...}`
   or a node note instead of raising.
 

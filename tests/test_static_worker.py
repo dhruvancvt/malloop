@@ -111,8 +111,8 @@ def test_run_static_local_when_no_worker(tmp_path, monkeypatch):
     # worker=None forces the local path; capa/floss aren't installed here, so both skip cleanly.
     monkeypatch.setattr(config, "CAPA_BIN", "definitely-not-capa")
     monkeypatch.setattr(config, "FLOSS_BIN", "definitely-not-floss")
-    report = run_static(tmp_path / "x", NoGhidra(), worker=None)
     (tmp_path / "x").write_bytes(b"MZ")
+    report = run_static(tmp_path / "x", NoGhidra(), worker=None)
     assert report["capa"] == {"skipped": "capa not found"}
     assert report["floss"] == {"skipped": "floss not found"}
     assert "worker" not in report

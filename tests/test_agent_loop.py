@@ -5,9 +5,11 @@ executor (validation, budgets, refusals), the action trace and the final report.
 """
 import json
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_minidump import make_minidump, make_pe, mapped
 from test_unpack import make_dmg, make_macho64, zip_bytes
 
 from malloop import cli, config
@@ -392,3 +394,176 @@ def test_crash_marks_the_run_failed_instead_of_leaving_it_live(workspace):
     status = json.loads((run_dir / "status.json").read_text())
     assert status == {"stage": "failed", "error": "TypeError: Could not resolve authentication method",
                       "ts": status["ts"]}
+
+
+# ---------------------------------------------------------------- dropped files and memory dumps
+
+SECRET = b"http://c2-from-memory.example.xyz/gate"
+
+
+class DroppingSandbox(FakeSandbox):
+    """Reports what an updated guest agent reports: dropped files, a process dump, and some hostile metadata."""
+
+    def detonate(self, sample, duration, args, network, out_dir, dump=False):
+        report = super().detonate(sample, duration, args, network, out_dir, dump)
+        (out_dir / "drop01.bin").write_bytes(b"Write-Host 'stage two'")
+        (out_dir / "drop02.bin").write_bytes(zip_bytes({"inner.exe": MALFORMED_PE + b"inner"}))
+        (out_dir / "drop03.bin").write_bytes(sample.read_bytes())
+        (out_dir / "pid4242.dmp").write_bytes(make_minidump(
+            [(0x10000, b"\x00" * 5000 + b"filler-string\x00" * 5000 + SECRET + b"\x00"), (0x900000, mapped(make_pe()))]))
+        report["new_processes"] = [{"ProcessId": 4242, "Name": "dropper.exe"}]
+        report["artifacts"] = ["drop01.bin", "drop02.bin", "drop03.bin", "pid4242.dmp"]
+        report["dropped_files"] = [
+            {"artifact": "drop01.bin", "path": "C:\\Users\\a\\..\\up:date?.ps1", "image": "dropper.exe", "from_sample": True},
+            {"artifact": "drop02.bin", "path": "C:\\Temp\\pkg.zip", "image": "svchost.exe", "from_sample": False},
+            {"artifact": "drop03.bin", "path": "C:\\Temp\\copy.exe", "image": "dropper.exe", "from_sample": True},
+            {"artifact": "../../../secret", "path": "x"}, {"artifact": 5}, "nonsense",
+        ]
+        report["drops_not_collected"] = [{"path": "C:\\gone.exe", "reason": "no longer on disk"}]
+        return report
+
+
+def test_dropped_files_and_dumps_become_targets(workspace):
+    seen = {}
+
+    def by(m, **want):
+        return next(n for n in only_result(m)["new_files"] if all(w in str(n.get(k)) for k, w in want.items()))["id"]
+
+    def after_run(m):
+        seen["run"] = only_result(m)
+        seen["dump"], seen["ps1"] = by(m, type="minidump"), by(m, name="date?.ps1")
+        seen["carved"] = by(m, name="0x900000")
+        return [tool("switch_target", node_id=seen["dump"])]
+
+    def search(m):
+        seen["dump_static"] = only_result(m)["static"]
+        return [tool("search_strings", pattern="c2-from-memory")]
+
+    def to_script(m):
+        seen["search"] = only_result(m)
+        return [tool("switch_target", node_id=seen["ps1"])]
+
+    def to_carved(m):
+        seen["script"] = only_result(m)
+        return [tool("switch_target", node_id=seen["carved"])]
+
+    def finish(m):
+        seen["pe"] = only_result(m)["triage"]["pe"]
+        return [tool("finish", verdict="malicious", confidence=0.9, summary="s", evidence=["e"])]
+
+    client = ScriptedClient([
+        lambda m: [tool("run_dynamic", duration_seconds=30, network="none", dump_new_processes=True, hypothesis="h")],
+        after_run, search, to_script, to_carved, finish])
+    sample = workspace / "dropper.exe"
+    sample.write_bytes(MALFORMED_PE)
+    report = cli.analyze(sample, static_only=False, client=client, sandbox=DroppingSandbox())
+
+    new = {n["id"]: n for n in seen["run"]["new_files"]}
+    assert {n["type"] for n in new.values()} == {"script", "zip", "pe", "minidump"}
+    assert next(n for n in new.values() if n["name"].endswith("copy.exe"))["duplicate_of"] == "n0"
+    assert "not linked to the sample" in next(n for n in new.values() if n["name"].endswith("pkg.zip"))["origin"]
+    assert any(n["name"] == "inner.exe" for n in new.values())      # containers are unpacked too
+    assert seen["run"]["drops_not_collected"][0]["path"] == "C:\\gone.exe"
+
+    assert all("skipped" in seen["dump_static"][k] for k in ("capa", "floss", "ghidra"))
+    # the whole dump is searched, not just the first few thousand strings, and hits can be read back
+    assert seen["search"]["matches"] == [SECRET.decode()]
+    dump = next(report.parent.rglob("pid4242.dmp")).read_bytes()
+    assert dump[seen["search"]["offsets"][0]:].startswith(SECRET)
+    assert seen["script"]["triage"]["type"] == "script"             # extension survives, so it runs as a script
+    assert seen["pe"]["sections"][0]["name"] == ".text"
+
+    run_dir = report.parent
+    nodes = json.loads((run_dir / "unpack.json").read_text())
+    for n in nodes:
+        assert n["children"] == [c["id"] for c in nodes if c["parent"] == n["id"]]  # each child listed once
+    assert len(nodes) == 1 + len(new)
+    assert all(run_dir.resolve() in Path(n["path"]).resolve().parents for n in nodes[1:])
+    md = report.read_text(encoding="utf-8")
+    assert "## Dropped files and memory dumps" in md and "pkg.zip" in md and "## Container contents" not in md
+
+
+def test_new_files_do_not_crowd_out_the_telemetry(workspace, monkeypatch):
+    class Flood(FakeSandbox):
+        def detonate(self, sample, duration, args, network, out_dir, dump=False):
+            report = super().detonate(sample, duration, args, network, out_dir, dump)
+            report["dropped_files"] = []
+            report["drops_not_collected"] = [{"path": "C:\\" + "b" * 5000, "reason": "gone"}] * 50
+            for i in range(1, 41):
+                (out_dir / f"drop{i:02}.bin").write_bytes(b"MZ" + bytes([i]) * 50)
+                report["dropped_files"].append({"artifact": f"drop{i:02}.bin", "path": "C:\\" + "a" * 5000 + f"{i}.exe"})
+            return report
+
+    pages = []
+
+    def page(m):
+        pages.append(only_result(m))  # must parse: a clipped result would not be valid JSON
+        nxt = pages[-1].get("next_offset")
+        return [tool("list_extracted", offset=nxt)] if nxt else [
+            tool("finish", verdict="benign", confidence=0.1, summary="s", evidence=[])]
+
+    def first_page(m):
+        pages.append(only_result(m))
+        return [tool("list_extracted")]
+
+    client = ScriptedClient([
+        lambda m: [tool("run_dynamic", duration_seconds=30, network="none", hypothesis="h")], first_page] + [page] * 9)
+    sample = workspace / "dropper.exe"
+    sample.write_bytes(MALFORMED_PE)
+    cli.analyze(sample, static_only=False, client=client, sandbox=Flood())
+
+    assert pages[0]["dns_queries"] == ["evil.example.xyz"] and pages[0]["new_files_omitted"] > 0
+    assert [n["id"] for p in pages[1:] for n in p["nodes"]] == [f"n{i}" for i in range(41)]
+
+
+def test_host_filename_from_guest_path():
+    from malloop.tools import safe_name
+
+    assert safe_name("C:\\Users\\a\\evil.dll") == "evil.dll"
+    assert safe_name("..\\..") == "file" and safe_name("") == "file"
+    assert safe_name("C:\\a\\NUL.exe") == "_NUL.exe"
+    assert safe_name("a/b:c*.ps1. ") == "b_c_.ps1"
+    long = safe_name("x" * 500 + ".ps1")
+    assert len(long) <= 100 and long.endswith(".ps1")
+
+
+def test_busy_run_keeps_every_section_within_the_output_limit(workspace):
+    class Busy(DroppingSandbox):
+        def detonate(self, sample, duration, args, network, out_dir, dump=False):
+            report = super().detonate(sample, duration, args, network, out_dir, dump)
+            report["sysmon_events"] = [
+                e for i in range(60) for e in (
+                    {"id": 1, "Image": "a.exe", "ParentImage": "b.exe", "CommandLine": f"{i} " + "c" * 3000},
+                    {"id": 11, "TargetFilename": f"C:\\{i}" + "f" * 200},
+                    {"id": 13, "TargetObject": f"HKCU\\{i}" + "r" * 200, "Details": "d" * 500},
+                    {"id": 8, "Image": "injector.exe", "SourceImage": "injector.exe", "TargetImage": f"victim{i}.exe"})]
+            report["pcap"] = {"dns_queries": [{"name": f"{i}.{'n' * 200}.example", "count": 1} for i in range(30)],
+                              "tcp_connect_attempts": [{"dst": f"203.0.113.{i}:443", "count": 1} for i in range(30)]}
+            return report
+
+    seen = {}
+
+    def finish(m):
+        seen["raw"], seen["run"] = m[-1]["content"][0]["content"], only_result(m)
+        return [tool("finish", verdict="benign", confidence=0.1, summary="s", evidence=[])]
+
+    client = ScriptedClient([
+        lambda m: [tool("run_dynamic", duration_seconds=30, network="none", hypothesis="h")], finish])
+    sample = workspace / "dropper.exe"
+    sample.write_bytes(MALFORMED_PE)
+    cli.analyze(sample, static_only=False, client=client, sandbox=Busy())
+
+    run = seen["run"]
+    assert "[truncated" not in seen["raw"]
+    for section in ("new_files", "processes_created", "files_created", "registry_set", "remote_threads_or_access"):
+        assert run[section], section
+    assert run["pcap"]["dns_queries"] and run["pcap"]["tcp_connect_attempts"][0]["dst"] == "203.0.113.0:443"
+    assert run["omitted_to_fit"]["processes_created"] > 0
+
+
+def test_fit_leaves_small_results_alone_and_terminates_on_hopeless_ones():
+    from malloop.tools import fit_output
+
+    small = {"a": [1, 2], "b": {"c": ["x"]}}
+    assert fit_output(small, 1000) == small
+    fit_output({"a": {str(i): i for i in range(1000)}}, 100)  # nothing to shrink: returns instead of looping

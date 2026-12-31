@@ -2,16 +2,34 @@
 import json
 import re
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import config
 from .evidence import Run
 from .sandbox import Sandbox
 from .static_analysis import Ghidra, run_static
-from .triage import triage
+from .triage import search_file_strings, triage
+from .unpack import Budget, extend_tree
 
 READ_MAX_BYTES = 8000
 HEX_MAX_BYTES = 1024
+NEW_FILES_MAX = 15          # new files listed in a run_dynamic result; list_extracted has the rest
+DROPS_MAX = 60              # entries of the guest's dropped-file list that are looked at
+_DROP_ARTIFACT = re.compile(r"drop\d{1,3}\.bin", re.A)
+_DUMP_ARTIFACT = re.compile(r"pid(\d{1,10})\.dmp", re.A)
+_DOS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)", re.I)
+
+
+def safe_name(guest_path: str) -> str:
+    """The base name of a path reported by the guest, made safe to create on the host. Keeps the extension, which
+    decides how scripts are typed and how the guest launches a file."""
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", PureWindowsPath(guest_path).name.rstrip(". "))
+    if not name.strip("._"):
+        return "file"
+    if _DOS_DEVICE.match(name):
+        name = "_" + name
+    suffix = PureWindowsPath(name).suffix[:20]
+    return name if len(name) <= 100 else name[:100 - len(suffix)] + suffix
 
 
 def _looks_text(data: bytes) -> bool:
@@ -54,7 +72,7 @@ TOOLS = [
     },
     {
         "name": "search_strings",
-        "description": "Regex search over all extracted strings (static + FLOSS-decoded). Returns up to 100 matches.",
+        "description": "Regex search over all extracted strings (static + FLOSS-decoded). Returns up to 100 matches. On a memory dump it searches the whole dump and also returns file offsets for read_file.",
         "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]},
     },
     {
@@ -70,8 +88,8 @@ TOOLS = [
     },
     {
         "name": "list_extracted",
-        "description": "List every file recursively unpacked from the submitted container (zip/dmg/...), with type, size, entropy, YARA hits and unpack notes. Node ids are used by switch_target.",
-        "input_schema": {"type": "object", "properties": {}},
+        "description": "List every file available for analysis: those unpacked from the submitted container (zip/dmg/...), files the sample dropped during run_dynamic, memory dumps, and PEs rebuilt from dumps. Gives type, size, entropy, YARA hits, origin and notes. Node ids are used by switch_target. If the result has next_offset, call again with that offset for more.",
+        "input_schema": {"type": "object", "properties": {"offset": {"type": "integer", "minimum": 0}}},
     },
     {
         "name": "switch_target",
@@ -86,7 +104,8 @@ TOOLS = [
             "Expensive: consumes the dynamic time budget. network='none': nothing answers, so name lookups fail and "
             "only hardcoded-IP connection attempts appear. 'simulated': every DNS name resolves to a sinkhole address "
             "in 192.0.2.0/24, so the sample goes on to connect and its targets and ports show up in the pcap "
-            "(connections never complete). Real internet is never available."
+            "(connections never complete). Real internet is never available. Files the sample dropped, and PEs rebuilt "
+            "from memory dumps, come back as `new_files`: use switch_target to analyze one."
         ),
         "input_schema": {
             "type": "object",
@@ -94,7 +113,7 @@ TOOLS = [
                 "duration_seconds": {"type": "integer", "minimum": 15, "maximum": 300},
                 "args": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
                 "network": {"type": "string", "enum": ["none", "simulated"]},
-                "dump_new_processes": {"type": "boolean", "description": "Full memory dump of up to 5 spawned processes (for unpacked payloads)."},
+                "dump_new_processes": {"type": "boolean", "description": "Full memory dump of up to 5 new processes, the sample's own first. Unpacked or injected PEs are rebuilt from the dumps as new files. Use for packed samples."},
                 "hypothesis": {"type": "string", "description": "What you expect to observe and why."},
             },
             "required": ["duration_seconds", "network", "hypothesis"],
@@ -161,8 +180,50 @@ def summarize_dynamic(report: dict) -> dict:
         "network": sorted({f'{e.get("DestinationIp")}:{e.get("DestinationPort")}' for e in ev if e["id"] == 3})[:40],
         "remote_threads_or_access": [f'{e.get("Image")} -> {e.get("TargetImage")}' for e in ev if e["id"] in (8, 10)][:30],
         "artifacts": report.get("artifacts", []),
+        **{k: [str(m)[:300] if not isinstance(m, dict) else {x: str(m.get(x))[-200:] for x in ("path", "name", "reason") if x in m}
+               for m in report[k][:10]] for k in ("drops_not_collected", "artifacts_not_collected")
+           if isinstance(report.get(k), list) and report[k]},
         **_network_capture(report),
     }
+
+
+def _lists_in(obj, path: str = "") -> list[tuple[str, list]]:
+    """Every list inside nested dicts and lists, with a dotted path naming where it is."""
+    out = [(path, obj)] if isinstance(obj, list) else []
+    items = obj.items() if isinstance(obj, dict) else ((None, v) for v in obj)
+    for key, value in items:
+        if isinstance(value, (dict, list)):
+            out += _lists_in(value, path if key is None else f"{path}.{key}".lstrip("."))
+    return out
+
+
+def _cut_strings(obj, limit: int):
+    if isinstance(obj, str):
+        return obj if len(obj) <= limit else f"{obj[:limit]}...[+{len(obj) - limit} chars]"
+    if isinstance(obj, dict):
+        return {k: _cut_strings(v, limit) for k, v in obj.items()}
+    return [_cut_strings(v, limit) for v in obj] if isinstance(obj, list) else obj
+
+
+def fit_output(result: dict, limit: int) -> dict:
+    """Shrink a result to `limit` chars of JSON by thinning whichever list is biggest, so a busy section can't push
+    the ones after it past the final clip. `omitted_to_fit` counts the dropped entries per list."""
+    def size(obj) -> int:
+        return len(json.dumps(obj, default=str))
+
+    if size(result) <= limit:
+        return result
+    result = _cut_strings(result, 500)
+    omitted = Counter()
+    while size(result) + size(omitted) + 30 > limit:
+        path, biggest = max(((p, x) for p, x in _lists_in(result) if len(x) > 1), key=lambda c: size(c[1]),
+                            default=(None, None))
+        if biggest is None:
+            break
+        drop = max(1, len(biggest) // 4)
+        del biggest[-drop:]
+        omitted[path] += drop
+    return {**result, "omitted_to_fit": dict(omitted)} if omitted else result
 
 
 def _network_capture(report: dict) -> dict:
@@ -182,8 +243,16 @@ def compact_tree(nodes: list[dict], node_triage: dict[str, dict]) -> list[dict]:
         out.append({k: v for k, v in {
             "id": n["id"], "name": n["name"], "type": n["type"], "size": n["size"], "depth": n["depth"],
             "parent": n["parent"], "sha256": n["sha256"], "entropy": t.get("entropy"), "yara": t.get("yara") or None,
-            "duplicate_of": n["duplicate_of"], "unpacked_via": n["method"], "notes": n["notes"] or None,
+            "duplicate_of": n["duplicate_of"], "unpacked_via": n["method"], "notes": n["notes"] or None, "origin": n.get("origin"),
         }.items() if v is not None})
+    return out
+
+
+def _shorten(node: dict) -> dict:
+    """Bound the sample-controlled text in a compact_tree() entry. The end of a path says more than its start."""
+    out = {**node, "name": node["name"][-160:]}
+    if "notes" in out:
+        out["notes"] = [x[:200] for x in out["notes"][:5]]
     return out
 
 
@@ -198,6 +267,7 @@ class ToolExecutor:
         self.node_triage = node_triage
         self.target = target
         self.dynamic_reports: list[dict] = []
+        self.unpack_budget = Budget()  # shared by everything unpacked from detonations in this run
         self.final: dict | None = None
 
     def execute(self, name: str, params: dict) -> dict:
@@ -212,9 +282,75 @@ class ToolExecutor:
         self.run.log_action(name, params, result)
         return result
 
-    def _list_extracted(self) -> dict:
-        return {"current_target": self.target["id"],
-                "nodes": compact_tree(list(self.nodes.values()), self.node_triage)}
+    def _list_extracted(self, offset: int = 0) -> dict:
+        offset = max(0, int(offset))
+        entries = [_shorten(n) for n in compact_tree(list(self.nodes.values()), self.node_triage)]
+        page, room = [], config.MAX_TOOL_OUTPUT_CHARS - 200
+        for entry in entries[offset:]:
+            room -= len(json.dumps(entry)) + 2
+            if room < 0 and page:
+                break
+            page.append(entry)
+        out = {"current_target": self.target["id"], "total": len(entries), "nodes": page}
+        if offset + len(page) < len(entries):
+            out["next_offset"] = offset + len(page)
+        return out
+
+    def _add_new_files(self, run_number: int, report: dict, out_dir: Path) -> dict:
+        """Turn dropped files and memory dumps from a detonation into nodes. Everything in `report` is written by
+        the guest, which the sample may control, so only expected artifact names are used and paths are never."""
+        files = []
+        listed = report.get("dropped_files")
+        for i, drop in enumerate((listed if isinstance(listed, list) else [])[:DROPS_MAX], 1):
+            artifact = drop.get("artifact") if isinstance(drop, dict) else None
+            if not isinstance(artifact, str) or not _DROP_ARTIFACT.fullmatch(artifact):
+                continue
+            src, path = out_dir / artifact, str(drop.get("path") or "")
+            # Beside out_dir, like the pcap, so no artifact name can collide with it.
+            dest = out_dir.with_name(f"{out_dir.name}_dropped") / str(i) / safe_name(path)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                src.replace(dest)
+            except OSError:  # listed but not collected, or listed twice
+                continue
+            origin = f"dropped in dynamic run {run_number} by {str(drop.get('image') or 'unknown')[-120:]}"
+            if not drop.get("from_sample"):
+                origin += " (a process not linked to the sample)"
+            files.append((dest, path[-300:] or artifact, origin))
+        procs = report.get("new_processes")
+        names = {str(p.get("ProcessId")): str(p.get("Name"))[:80]
+                 for p in (procs if isinstance(procs, list) else []) if isinstance(p, dict)}
+        for path in sorted(out_dir.iterdir()):
+            if m := _DUMP_ARTIFACT.fullmatch(path.name):
+                files.append((path, f"{path.name} ({names.get(m[1], 'unknown process')})",
+                              f"memory dump from dynamic run {run_number}"))
+        if not files:
+            return {}
+
+        new = extend_tree(list(self.nodes.values()), self.target["id"], files, self.run.run_dir / "extracted",
+                          self.unpack_budget)
+        for node in new:
+            if not node["duplicate_of"]:
+                try:
+                    self.node_triage[node["id"]], _ = triage(Path(node["path"]), config.YARA_RULES_DIR)
+                except Exception as e:  # one hostile file must not cost the rest of the results
+                    node["notes"].append(f"triage failed: {type(e).__name__}: {e}")
+            self.nodes[node["id"]] = node
+        self.run.save("unpack", list(self.nodes.values()))
+
+        # Code first, then dumps and containers. Copies of known files and background Windows activity go last.
+        def rank(n):
+            return (bool(n["duplicate_of"]), "not linked to the sample" in (n["origin"] or ""),
+                    n["type"] not in ("pe", "script"), n["type"] == "unknown")
+
+        shown = [_shorten(n) for n in compact_tree(sorted(new, key=rank)[:NEW_FILES_MAX], self.node_triage)]
+        for entry in shown:
+            for key in ("sha256", "depth", "unpacked_via"):
+                entry.pop(key, None)
+        out = {"new_files": shown}
+        if len(new) > len(shown):
+            out["new_files_omitted"] = len(new) - len(shown)  # list_extracted has them all
+        return out
 
     def _switch_target(self, node_id: str) -> dict:
         node = self.nodes.get(node_id)
@@ -242,6 +378,8 @@ class ToolExecutor:
 
     def _search_strings(self, pattern: str) -> dict:
         rx = re.compile(pattern, re.I)
+        if self.target["type"] == "minidump":
+            return search_file_strings(Path(self.target["path"]), rx)
         return {"matches": [s for s in self.all_strings if rx.search(s)][:100]}
 
     def _read_file(self, offset: int = 0, length: int = 4000) -> dict:
@@ -282,7 +420,8 @@ class ToolExecutor:
                                     dump=dump_new_processes)
         self.dynamic_reports.append(raw)
         self.run.save(f"dynamic{n}_raw", raw)
-        return {"dynamic_run": n, **summarize_dynamic(raw)}
+        return fit_output({"dynamic_run": n, **self._add_new_files(n, raw, out_dir), **summarize_dynamic(raw)},
+                          config.MAX_TOOL_OUTPUT_CHARS)
 
     def _query_dynamic_events(self, dynamic_run: int, event_ids: list[int] | None = None,
                               contains: str | None = None) -> dict:

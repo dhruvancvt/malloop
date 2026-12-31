@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from . import config
+from .triage import sniff_type
 
 
 def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
@@ -116,6 +117,9 @@ def run_static(path: Path, ghidra: Ghidra, worker="auto") -> dict:
 
     `worker`: "auto" resolves it from config; None forces local tools; or pass a StaticWorker (tests).
     """
+    if sniff_type(path) == "minidump":
+        reason = "memory dump: switch_target to a PE carved from it, or use search_strings and read_file"
+        return {k: {"skipped": reason} for k in ("capa", "floss", "ghidra")}
     if worker == "auto":
         from .static_worker import get_static_worker
         worker = get_static_worker()

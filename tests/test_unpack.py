@@ -230,3 +230,13 @@ def test_lzfse_chunk_reported_not_crashing(tmp_path):
     nodes = unpack_tree(sample, tmp_path / "out")
     assert nodes[0]["method"] == "udif+carve"
     assert any("LZFSE" in n for n in nodes[0]["notes"]), nodes[0]["notes"]
+
+
+def test_malformed_container_is_noted_not_raised(tmp_path, monkeypatch):
+    """A sample chooses what it drops, so a hostile container must not abort the run it came from."""
+    monkeypatch.setattr(unpack, "seven_zip", lambda: None)
+    dmg = tmp_path / "x.dmg"
+    dmg.write_bytes(b"<?xml version='1.0'?><plist><broken".ljust(512, b"\x00")
+                    + (b"koly" + b"\x00" * 212 + struct.pack(">QQ", 0, 400)).ljust(512, b"\x00"))
+    (root,) = unpack_tree(dmg, tmp_path / "out")
+    assert root["type"] == "dmg" and "unpack failed" in root["notes"][0]

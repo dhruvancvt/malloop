@@ -73,7 +73,7 @@ def executor(sample: Path, sandbox):
 def dll():
     src = BIN / "exports.dll"
     (BIN / "with space").mkdir(exist_ok=True)
-    names = {"plain": src, "space": BIN / "with space" / "my sample.dll", "noext": BIN / "0123abcd"}
+    names = {"plain": src, "space": BIN / "with space" / "my sample.dll", "noext": BIN / "0123abcd", "dat": BIN / "payload.dat"}
     for p in names.values():
         if p != src:
             shutil.copyfile(src, p)
@@ -93,6 +93,12 @@ def dll():
     go("no export only loads the DLL", lambda m, r: bool(m) and all(x.startswith("attach|") for x in m))
     go("file name with a space", lambda m, r: any(x.startswith("StartW1|") for x in m), sample="space", export="StartW1")
     go("file name without an extension", lambda m, r: any(x.startswith("StartW1|") for x in m), sample="noext", export="StartW1")
+    loaded = lambda m, r: bool(m) and all(x.startswith("attach|") for x in m)  # noqa: E731
+    go("no export, DLL without an extension", loaded, sample="noext")
+    go("no export, DLL named .dat", loaded, sample="dat")
+    go("export, DLL named .dat", lambda m, r: any(x.startswith("StartW1|") for x in m), sample="dat", export="StartW1")
+    go("older guest agent is flagged for a DLL without an extension", lambda m, r: "was not called" in r.get("export_note", ""),
+       sample="noext", guest=OLD)
     go("unknown export is refused without running", lambda m, r: "error" in r and not m, export="Nope")
     go("older guest agent is flagged", lambda m, r: "was not called" in r.get("export_note", ""), guest=OLD, export="StartW1")
 
@@ -154,8 +160,26 @@ def drops():
     check(f"a string that exists only in memory is found ({time.time() - began:.0f}s)", bool(found.get("matches")), found)
 
 
+def dropdll():
+    """Needs PRs 37 and 39 together: 37 launches a renamed copy, 39 must still link its drops to the sample."""
+    shutil.rmtree(r"C:\Users\Public\malloop-test", ignore_errors=True)
+    sample = BIN / "my drop sample.dll"
+    shutil.copyfile(BIN / "dropdll.dll", sample)
+    ex, _ = executor(sample, ThisVM())
+    ex.nodes["n0"].update(size=sample.stat().st_size, sha256="0" * 64, depth=0, parent=None, children=[],
+                          method=None, notes=[], origin=None)
+    res = ex.execute("run_dynamic", {"duration_seconds": 15, "network": "none", "hypothesis": "vm test"})
+    new = [n for n in ex.nodes.values() if n["id"] != "n0"]
+    print("      launch", res.get("launch"), "error", res.get("error"), "missed", res.get("drops_not_collected"), flush=True)
+    bat = next((n for n in new if n["name"].endswith("from-dll.bat")), None)
+    check("launched through a renamed copy", "my_drop_sample.dll" in json.dumps(res.get("launch")), res.get("launch"))
+    check("the DLL's file is credited to the sample", bool(bat) and "not linked" not in bat["origin"], bat)
+    check("the agent's own copies are not reported as drops", not any("drop sample" in n["name"] or "drop_sample" in n["name"]
+                                                                     for n in new), [n["name"] for n in new])
+
+
 for c in sys.argv[3:]:
     print(f"== {c}", flush=True)
-    {"injection": injection, "dll": dll, "network": network, "drops": drops}[c]()
+    {"injection": injection, "dll": dll, "network": network, "drops": drops, "dropdll": dropdll}[c]()
 print(f"{len(failures)} failed: {failures}")
 sys.exit(bool(failures))

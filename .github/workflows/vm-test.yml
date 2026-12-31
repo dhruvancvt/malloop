@@ -13,8 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: "PR 35 fake services", refs: "7qs499", checks: network, repeat: 10}
-          - {name: "all four together", refs: "h7xdgb ykzp2a 7qs499 uuab6a", checks: "injection dll network"}
+          - {name: "PR 37 dll exports", refs: "ykzp2a", checks: dll}
+          - {name: "PR 39 drops and dumps", refs: "sppcxk", checks: drops}
+          - {name: "PRs 37 and 39 together", refs: "ykzp2a sppcxk", checks: "dropdll drops", fix: fix_37_39_merge.py}
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -26,10 +27,11 @@ jobs:
         env: {REFS: "${{ matrix.refs }}"}
         run: |
           git config user.name vmtest && git config user.email vmtest@example.invalid
-          printf '%s merge=union\n' README.md requirements.txt malloop/tools.py tests/test_guest_protocol.py > .git/info/attributes
+          echo '* merge=union' > .git/info/attributes
           git worktree add -q --detach old origin/main
           git worktree add -q --detach tree origin/main
           for r in $REFS; do git -C tree merge -q --no-edit "origin/claude/project-thread-$r"; done
+          if [ -n "${{ matrix.fix }}" ]; then python vmtest/${{ matrix.fix }} tree; fi
           git -C tree log --oneline -8
           pip install -q -r tree/requirements.txt pytest
       - name: Unit tests on Windows
@@ -58,6 +60,7 @@ jobs:
           gcc -O1 -o C:\vmtest\victim.exe vmtest/victim.c
           gcc -O1 -o C:\vmtest\injector.exe vmtest/injector.c
           gcc -O1 -shared -o C:\vmtest\exports.dll vmtest/exports.c vmtest/exports.def
+          gcc -O1 -shared -o C:\vmtest\dropdll.dll vmtest/dropdll.c
           gcc -O1 -o C:\vmtest\dropper.exe vmtest/dropper.c
           Invoke-WebRequest https://download.sysinternals.com/files/Procdump.zip -OutFile C:\sysmon\p.zip
           Expand-Archive C:\sysmon\p.zip C:\procdump

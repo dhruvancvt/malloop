@@ -416,7 +416,7 @@ def detonate(ex, **kw):
 
 def test_run_dynamic_calls_the_chosen_export(tmp_path):
     ex, sandbox = dll_executor(tmp_path, make_pe(["StartW", None, "run<int>", "#1"]))
-    for asked, launched in [("StartW", "StartW"), ("#1", "#1"), ("#2", "#2"), (None, None),
+    for asked, launched in [("StartW", "StartW"), ("#1", "#1"), ("#2", "#2"),
                             # Unusual names never reach the guest's command line: they go by ordinal instead
                             ("run<int>", "#3")]:
         r = detonate(ex, **({"export": asked} if asked else {}))
@@ -452,3 +452,14 @@ def test_dynamic_summary_keeps_the_export_warning():
     from malloop.tools import summarize_dynamic
     assert summarize_dynamic({"export_note": "old guest"})["export_note"] == "old guest"
     assert "export_note" not in summarize_dynamic({})
+
+
+def test_run_dynamic_loads_a_dll_whatever_its_filename(tmp_path):
+    """The guest picks a launcher by extension, so the host has to say that `<hash>` or `x.dat` is a DLL."""
+    for name in ("0123abcd", "x.dat", "x.dll"):
+        ex, sandbox = dll_executor(tmp_path, make_pe(["StartW"]), name=name)
+        assert "error" not in detonate(ex)
+        assert sandbox.calls[-1]["export"] == "DllMain"
+    ex, sandbox = dll_executor(tmp_path, make_pe(["StartW"], dll=False), name="x.exe")
+    detonate(ex)
+    assert sandbox.calls[-1]["export"] is None

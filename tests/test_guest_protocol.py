@@ -187,6 +187,11 @@ def test_guest_that_ignores_the_export_is_flagged(guest, tmp_path, monkeypatch):
     report = RecordingVM().detonate(sample, 15, [], "none", tmp_path / "out", export="StartW")
     assert "StartW was not called" in report["export_note"]
     assert "export_note" not in RecordingVM().detonate(sample, 15, [], "none", tmp_path / "out")
+    # An old guest does load a .dll by default, but launches any other name like an EXE
+    assert "export_note" not in RecordingVM().detonate(sample, 15, [], "none", tmp_path / "out", export="DllMain")
+    unnamed = sample.rename(tmp_path / "0123abcd")
+    report = RecordingVM().detonate(unnamed, 15, [], "none", tmp_path / "out", export="DllMain")
+    assert "DllMain was not called" in report["export_note"]
 
 
 def test_launch_command(tmp_path):

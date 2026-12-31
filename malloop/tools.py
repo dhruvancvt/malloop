@@ -310,10 +310,14 @@ class ToolExecutor:
         if self.target["type"] not in WINDOWS_RUNNABLE:
             return {"error": f"current target is type '{self.target['type']}'; the sandbox only has a Windows "
                              "guest. Analyze it statically, or switch_target to a Windows-runnable file."}
+        pe = self.node_triage.get(self.target["id"], {}).get("pe", {})
         if export is not None:
-            export, error = resolve_export(self.node_triage.get(self.target["id"], {}).get("pe", {}), export)
+            export, error = resolve_export(pe, export)
             if error:
                 return error
+        elif pe.get("is_dll"):
+            # Said explicitly because the guest goes by extension, and would run a DLL named by hash as an EXE.
+            export = "DllMain"
         remaining = config.MAX_DYNAMIC_SECONDS_TOTAL - self.run.dynamic_seconds_used
         if duration_seconds > remaining:
             return {"error": f"dynamic budget exhausted ({remaining}s left)"}

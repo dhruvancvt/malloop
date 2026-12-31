@@ -68,10 +68,13 @@ class Sandbox(ABC):
                                    timeout=duration + 120)
             resp.raise_for_status()
             report = resp.json()
-            if export and "launch" in report and (report["launch"] or {}).get("export") != export:
+            # An older guest still loads a file named .dll through DllMain, so only that case needs no warning.
+            default_load = export == "DllMain" and sample.suffix.lower() == ".dll"
+            if (export and not default_load and "launch" in report
+                    and (report["launch"] or {}).get("export") != export):
                 report["export_note"] = (f"{export} was not called: the guest agent in the VM snapshot predates export "
-                                         "selection. Treat this as a plain run. Update guest_agent.py in the VM and "
-                                         "retake the snapshot.")
+                                         "selection, so it started the file by its extension. Update guest_agent.py in "
+                                         "the VM and retake the snapshot.")
             for name in report.get("artifacts", []):
                 blob = self._guest("GET", f"/artifact/{name}", timeout=120)
                 if blob.ok:

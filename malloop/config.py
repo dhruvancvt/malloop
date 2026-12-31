@@ -9,6 +9,10 @@ def _env(name: str, default: str) -> str:
     return os.environ.get(name, default)
 
 
+def _ports(name: str, default: str) -> list[int]:
+    return [int(p) for p in _env(name, default).split(",") if p.strip()]
+
+
 RUNS_DIR = Path(_env("MALLOOP_RUNS_DIR", str(ROOT / "runs")))
 
 # Web viewer: read-only local browser for runs/<id>/ reports. Loopback-only by default — run reports
@@ -59,3 +63,9 @@ PCAP_MAX_PACKETS = int(_env("MALLOOP_PCAP_MAX_PACKETS", "200000"))
 # Host-only address the fake DNS listens on during `simulated` runs. Blank disables it. Never a wildcard address.
 FAKEDNS_BIND = _env("MALLOOP_FAKEDNS_BIND", "192.168.56.1")
 FAKEDNS_PORT = int(_env("MALLOOP_FAKEDNS_PORT", "53"))
+# TCP ports the fake services accept on, at the sinkhole addresses only. HTTP, TLS and raw protocols are told
+# apart by content on the first list; the second greets the client as SMTP. Blank both to disable.
+FAKE_SERVICE_PORTS = _ports("MALLOOP_FAKE_SERVICE_PORTS", "80,443,8000,8080,8443")
+FAKE_SMTP_PORTS = _ports("MALLOOP_FAKE_SMTP_PORTS", "25,465,587")
+# Space the captured requests may take in a run_dynamic result (the full records are in dynamicN_raw.json).
+FAKE_SERVICES_MAX_CHARS = int(_env("MALLOOP_FAKE_SERVICES_MAX_CHARS", "5000"))

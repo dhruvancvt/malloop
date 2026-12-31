@@ -91,6 +91,7 @@ def test_detonate_roundtrip(guest, tmp_path):
     assert vm.capture == tmp_path / "collected.pcap"
     assert report["pcap"]["dns_queries"] == [{"name": "beacon.example.xyz", "count": 1}]
     assert report["fake_dns"]["listening"].startswith("127.0.0.1:")
+    assert report["fake_services"]["connections"] == []
 
 
 def test_no_fake_dns_without_simulated_network(guest, tmp_path):
@@ -98,7 +99,7 @@ def test_no_fake_dns_without_simulated_network(guest, tmp_path):
     sample.write_bytes(b"MZ")
     (tmp_path / "out").mkdir()
     report = RecordingVM().detonate(sample, 15, [], "none", tmp_path / "out")
-    assert "fake_dns" not in report and "pcap" in report
+    assert "fake_dns" not in report and "fake_services" not in report and "pcap" in report
 
 
 def test_guest_artifact_cannot_overwrite_host_capture(guest, tmp_path, monkeypatch):

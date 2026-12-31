@@ -11,6 +11,7 @@ malloop is a malware analysis pipeline:
 3. **Stage 2: static** (`malloop/static_analysis.py`, `ghidra_scripts/`). Ghidra headless, capa, FLOSS.
 4. **Stage 3: agent loop** (`malloop/agent.py`, `malloop/tools.py`). Claude requests follow-up actions from a fixed tool catalog.
 5. **Dynamic**: `malloop/sandbox/` controls the VM lifecycle, and `malloop/guest/guest_agent.py` runs inside the VM.
+   For `simulated` runs the host answers DNS (`malloop/fakedns.py`) and HTTP, TLS and SMTP (`malloop/fakeservices.py`).
 
 Entry point: `python -m malloop analyze <file> [--static-only]` (`malloop/cli.py`). Run artifacts go to `runs/` (git-ignored).
 

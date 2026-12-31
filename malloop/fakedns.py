@@ -11,6 +11,7 @@ import socket
 import struct
 import threading
 from collections import Counter
+from collections.abc import Callable
 from typing import NamedTuple
 
 SINKHOLE_PREFIX = "192.0.2."
@@ -85,8 +86,9 @@ class FakeDNS:
     `summary()` reporting why it was skipped, and the detonation carries on without it.
     """
 
-    def __init__(self, bind: str, port: int):
-        self.bind, self.port = bind, port
+    def __init__(self, bind: str, port: int, on_answer: Callable[[str, str], None] | None = None):
+        """`on_answer(name, ip)` runs before each A answer is sent, so `ip` can be made ready for the connection."""
+        self.bind, self.port, self.on_answer = bind, port, on_answer
         self.error: str | None = None
         self.seen: Counter = Counter()
         self.answers: dict[tuple[str, int], str | None] = {}
@@ -146,6 +148,8 @@ class FakeDNS:
                 self.answers[key] = answer
             else:
                 self.dropped += 1
+            if answer and self.on_answer:
+                self.on_answer(q.name, answer)
             try:
                 self._sock.sendto(response, addr)
             except OSError:

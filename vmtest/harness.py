@@ -7,6 +7,8 @@ import sys
 import time
 from pathlib import Path
 
+import pefile
+
 TREE, OLD = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 os.environ.update(MALLOOP_GUEST_URL="http://127.0.0.1:8765", MALLOOP_GUEST_TOKEN="vmtest", MALLOOP_RUNS_DIR=r"C:\vmtest\runs")
 sys.path.insert(0, str(TREE))
@@ -102,6 +104,7 @@ def network():
     client = (out / "client.txt").read_text() if (out / "client.txt").exists() else "no client log"
     print("      client:", client.replace("\n", "; "), "\n      dns:", json.dumps(report.get("fake_dns"))[:600], flush=True)
     seen = json.dumps(report.get("fake_services"))
+    print("      errors:", json.dumps(report.get("fake_services", {}).get("errors")), flush=True)
     check("HTTP request and body captured", "gate.php?id=42" in seen and "host=VM&user=test" in seen, seen)
     check("HTTPS request decrypted", "https://tls.malloop-test.example/checkin" in seen, client)
     check("SMTP login and mail captured over STARTTLS", all(x in seen for x in ("not-a-real-password", "pretend loot")), client)
@@ -140,7 +143,8 @@ def drops():
     check("the PE hidden in memory was rebuilt", bool(hidden), [n["name"] for n in pes])
     if hidden:
         got = ex.execute("switch_target", {"node_id": hidden[0]["id"]})
-        check("the rebuilt PE parses, with its export", "StartW1" in json.dumps(got.get("triage", {})),
+        check("the rebuilt PE parses, with its export", any(
+                  e.name == b"StartW1" for e in pefile.PE(hidden[0]["path"]).DIRECTORY_ENTRY_EXPORT.symbols),
               {"error": got.get("error"), "pe": got.get("triage", {}).get("pe")})
         original = triage(BIN / "exports.dll", config.YARA_RULES_DIR)[0]["pe"].get("imports")
         check("the rebuilt PE has the original's imports", got.get("triage", {}).get("pe", {}).get("imports") == original, "")

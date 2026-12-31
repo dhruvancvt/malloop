@@ -1,4 +1,6 @@
-[Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+# Compiled, because PowerShell 5.1 can't run a script block on the thread that validates the certificate.
+Add-Type 'public class AnyCert { public static void Use() { System.Net.ServicePointManager.ServerCertificateValidationCallback = (a, b, c, d) => true; } }'
+[AnyCert]::Use()
 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
 $log = 'C:\malloop\out\client.txt'
 function Try-It($name, $block) { try { & $block; "$name ok" | Add-Content $log } catch { "$name failed: $_" | Add-Content $log } }

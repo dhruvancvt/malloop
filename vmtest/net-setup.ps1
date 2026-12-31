@@ -1,5 +1,8 @@
 # The README's own "Fake services" commands, with another static adapter on the VM standing in for the host-only one.
 $ErrorActionPreference = 'Stop'
+"port 80 before: $((Get-NetTCPConnection -LocalPort 80 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { "$($_.LocalAddress) pid $($_.OwningProcess)" }) -join ', ')"
+# The runner image comes with a web server on port 80 of every address.
+Get-Service W3SVC -ErrorAction SilentlyContinue | Stop-Service -Force
 Get-NetIPInterface -AddressFamily IPv4 | Format-Table InterfaceIndex, InterfaceAlias, Dhcp | Out-String
 $if0 = Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -like 'vEthernet*' -and $_.Dhcp -eq 'Disabled' } | Select-Object -First 1
 if (-not $if0) {

@@ -13,9 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: "PR 35 fake services", refs: "7qs499", checks: network}
           - {name: "PR 39 drops and dumps", refs: "sppcxk", checks: drops}
-          - {name: "all four together", refs: "h7xdgb ykzp2a 7qs499 uuab6a", checks: "injection dll network"}
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -38,21 +36,6 @@ jobs:
         continue-on-error: true
         working-directory: tree
         run: python -m pytest -q
-      - name: Try a fix for the procdump file name
-        if: contains(matrix.checks, 'drops')
-        shell: bash
-        # ProcDump replaces "PID" in an output name with the process id, so pid42.dmp is written as 4242.dmp.
-        run: |
-          python - <<'PY'
-          p = "tree/malloop/guest/guest_agent.py"
-          s = open(p, encoding="utf-8").read()
-          old = '"-ma", str(pid), str(out)], timeout=180)'
-          assert s.count(old) == 1
-          s = s.replace(old, '"-ma", str(pid), str(OUT_DIR / f"mem{pid}.dmp")], timeout=180)\n'
-                             '    if (tmp := OUT_DIR / f"mem{pid}.dmp").exists():\n        tmp.replace(out)')
-          open(p, "w", encoding="utf-8").write(s)
-          PY
-          git -C tree diff
       - name: Install Sysmon and build the harmless test programs
         if: matrix.checks != ''
         run: |

@@ -1,7 +1,10 @@
 """Stage 1: deterministic triage. Pure Python, never executes the sample."""
 import hashlib
 import math
+import mmap
 import re
+import time
+from itertools import chain, islice
 from pathlib import Path
 
 MAGIC = [
@@ -15,6 +18,7 @@ MAGIC = [
     (b"\xd0\xcf\x11\xe0", "ole"),
     (b"7z\xbc\xaf", "7z"),
     (b"Rar!", "rar"),
+    (b"MDMP", "minidump"),
 ]
 
 
@@ -55,10 +59,31 @@ def entropy(data: bytes) -> float:
 
 
 def strings(data: bytes, min_len: int = 6, limit: int = 4000) -> list[str]:
-    ascii_ = re.findall(rb"[\x20-\x7e]{%d,}" % min_len, data)
-    utf16 = re.findall(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data)
-    out = [s.decode() for s in ascii_] + [s.decode("utf-16le") for s in utf16]
-    return out[:limit]
+    # Lazy, so a memory dump with millions of strings doesn't build them all to keep the first few thousand.
+    ascii_ = (m[0].decode() for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data))
+    utf16 = (m[0].decode("utf-16le") for m in re.finditer(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data))
+    return list(islice(chain(ascii_, utf16), limit))
+
+
+DUMP_STRING = re.compile(rb"(?:[\x20-\x7e]\x00){6,1000}|[\x20-\x7e]{6,1000}")
+
+
+def search_file_strings(path: Path, rx: re.Pattern, limit: int = 100, max_seconds: float = 60) -> dict:
+    """Search every string in a file too big for `strings()`, such as a memory dump. Gives file offsets."""
+    matches, offsets, truncated = [], [], False
+    deadline = time.monotonic() + max_seconds
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        for m in DUMP_STRING.finditer(mm):
+            if len(matches) >= limit or time.monotonic() > deadline:
+                truncated = True
+                break
+            raw = m[0]
+            text = raw.decode("utf-16le" if raw[1] == 0 else "ascii")
+            if hit := rx.search(text):
+                start = max(0, hit.start() - 100)  # keep the match when a long string is shortened
+                matches.append(text[start:start + 300])
+                offsets.append(m.start() + start * (2 if raw[1] == 0 else 1))
+    return {"matches": matches, "offsets": offsets, "truncated": truncated}
 
 
 IOC_PATTERNS = {
@@ -133,7 +158,8 @@ def triage(path: Path, rules_dir: Path) -> dict:
         "md5": hashlib.md5(data).hexdigest(),
         "sha1": hashlib.sha1(data).hexdigest(),
         "sha256": hashlib.sha256(data).hexdigest(),
-        "entropy": round(entropy(data), 3),
+        # Slow over hundreds of MB, and says nothing about a whole process.
+        "entropy": None if kind == "minidump" else round(entropy(data), 3),
         "string_count": len(strs),
         "iocs": extract_iocs(strs),
         "yara": yara_scan(path, rules_dir),

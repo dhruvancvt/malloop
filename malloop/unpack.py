@@ -1,4 +1,4 @@
-"""Recursive, bounded container unpacking (ZIP, DMG, and anything 7-Zip understands when it's installed).
+"""Recursive, bounded container unpacking (ZIP, DMG, process memory dumps, and anything 7-Zip understands when it's installed).
 
 Produces a flat list of nodes forming a tree. Nothing is ever executed. Every extraction is bounded by
 depth, file count, total bytes and compression ratio, and output paths are confined to the run directory.
@@ -24,9 +24,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
 from . import config
+from .minidump import MinidumpError, carve_pes
 from .triage import sniff_type
 
-CONTAINER_TYPES = {"zip", "dmg", "7z", "rar", "hfs", "apfs"}
+CONTAINER_TYPES = {"zip", "dmg", "7z", "rar", "hfs", "apfs", "minidump"}
 ARCHIVE_PASSWORDS = [b"infected", b"malware", b"virus"]
 CHUNK = 1 << 20
 
@@ -63,6 +64,7 @@ class Node:
     children: list[str] = field(default_factory=list)
     duplicate_of: str | None = None
     notes: list[str] = field(default_factory=list)
+    origin: str | None = None  # for files that came out of a detonation
 
 
 def _sha256(path: Path) -> str:
@@ -349,53 +351,80 @@ def extract_dmg(path: Path, dest: Path, budget: Budget) -> tuple[list[tuple[Path
 
 # ---------------------------------------------------------------- recursion
 
-def unpack_tree(sample: Path, out_dir: Path) -> list[dict]:
-    budget = Budget()
-    nodes: list[Node] = []
-    by_hash: dict[str, str] = {}
+class _Tree:
+    """Adds files to a node list, unpacking containers as it goes. `nodes` may already hold an earlier tree."""
 
-    def add(path: Path, name: str, depth: int, parent: str | None) -> Node:
-        node = Node(id=f"n{len(nodes)}", path=str(path), name=name, type=sniff_type(path),
-                    size=path.stat().st_size, sha256=_sha256(path), depth=depth, parent=parent)
-        if node.sha256 in by_hash:
-            node.duplicate_of = by_hash[node.sha256]
+    def __init__(self, out_dir: Path, budget: Budget, nodes: list[Node], max_depth: int):
+        self.out_dir, self.budget, self.nodes, self.max_depth = out_dir, budget, nodes, max_depth
+        self.by_hash = {n.sha256: n.id for n in reversed(nodes) if not n.duplicate_of}
+
+    def add(self, path: Path, name: str, depth: int, parent: str | None, origin: str | None = None) -> Node:
+        node = Node(id=f"n{len(self.nodes)}", path=str(path), name=name, type=sniff_type(path),
+                    size=path.stat().st_size, sha256=_sha256(path), depth=depth, parent=parent, origin=origin)
+        if node.sha256 in self.by_hash:
+            node.duplicate_of = self.by_hash[node.sha256]
         else:
-            by_hash[node.sha256] = node.id
-        nodes.append(node)
+            self.by_hash[node.sha256] = node.id
+        self.nodes.append(node)
         if parent is not None:
-            nodes[int(parent[1:])].children.append(node.id)
+            self.nodes[int(parent[1:])].children.append(node.id)
         return node
 
-    def visit(node: Node) -> None:
+    def visit(self, node: Node) -> None:
         if node.type not in CONTAINER_TYPES or node.duplicate_of:
             return
-        if node.depth >= config.UNPACK_MAX_DEPTH:
+        if node.depth >= self.max_depth:
             node.notes.append(f"not unpacked: depth limit {config.UNPACK_MAX_DEPTH}")
             return
-        dest = out_dir / node.id
+        dest = self.out_dir / node.id
         try:
             if node.type == "zip":
-                files, notes = extract_zip(Path(node.path), dest, budget)
+                files, notes = extract_zip(Path(node.path), dest, self.budget)
                 method = "zipfile"
             elif node.type == "dmg":
-                files, notes, method = extract_dmg(Path(node.path), dest, budget)
+                files, notes, method = extract_dmg(Path(node.path), dest, self.budget)
+            elif node.type == "minidump":
+                files, notes = carve_pes(Path(node.path), dest, self.budget)
+                method = "memory carve"
             else:
-                files, notes = extract_7z(Path(node.path), dest, budget)
+                files, notes = extract_7z(Path(node.path), dest, self.budget)
                 method = "7z"
-        except (UnpackError, zipfile.BadZipFile, OSError, KeyError, plistlib.InvalidFileException) as e:
-            node.notes.append(f"unpack failed: {e}")
+        except Exception as e:  # malformed containers break parsers in many ways; none may abort the run
+            node.notes.append(f"unpack failed: {e if isinstance(e, (UnpackError, MinidumpError)) else repr(e)}")
             return
         node.method = method
         node.notes += notes
         for fpath, name in files:
             try:
-                child = add(fpath, name, node.depth + 1, node.id)
+                child = self.add(fpath, name, node.depth + 1, node.id)
             except OSError:
                 continue
-            visit(child)
+            self.visit(child)
 
-    visit(add(sample, sample.name, 0, None))
-    return [asdict(n) for n in nodes]
+
+def unpack_tree(sample: Path, out_dir: Path) -> list[dict]:
+    tree = _Tree(out_dir, Budget(), [], config.UNPACK_MAX_DEPTH)
+    tree.visit(tree.add(sample, sample.name, 0, None))
+    return [asdict(n) for n in tree.nodes]
+
+
+def extend_tree(nodes: list[dict], parent: str, files: list[tuple[Path, str, str]], out_dir: Path,
+                budget: Budget) -> list[dict]:
+    """Add files found after the initial unpack (path, name, origin) under `parent`, unpacking them like any other.
+
+    Returns only the new nodes, and records them in the parent's `children`. The depth limit counts from `parent`.
+    """
+    parent_node = next(n for n in nodes if n["id"] == parent)
+    depth = parent_node["depth"] + 1
+    tree = _Tree(out_dir, budget, [Node(**n) for n in nodes], depth + config.UNPACK_MAX_DEPTH)
+    for path, name, origin in files:
+        try:
+            node = tree.add(path, name, depth, parent, origin)
+        except OSError:  # e.g. quarantined by the host's antivirus
+            continue
+        parent_node["children"].append(node.id)
+        tree.visit(node)
+    return [asdict(n) for n in tree.nodes[len(nodes):]]
 
 
 TARGET_PRIORITY = {"pe": 0, "macho": 1, "macho-fat": 1, "elf": 2, "script": 3, "ole": 4, "pdf": 5}

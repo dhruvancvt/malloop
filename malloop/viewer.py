@@ -328,7 +328,7 @@ def render_run(run_id: str) -> bytes | None:
         rows = "".join(
             f"<tr><td>{_esc(n.get('id'))}</td><td>{_esc(n.get('depth'))}</td><td>{_esc(n.get('name'))}</td>"
             f"<td>{_esc(n.get('type'))}</td><td>{_esc(n.get('size'))}</td></tr>" for n in unpack)
-        sections.append("<div class='section'><h2>Container contents</h2>"
+        sections.append("<div class='section'><h2>Files</h2>"
                          "<table><tr><th>id</th><th>depth</th><th>name</th><th>type</th><th>size</th></tr>"
                          + rows + "</table></div>")
 

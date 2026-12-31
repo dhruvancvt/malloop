@@ -16,7 +16,8 @@ from .triage import triage
 from .unpack import pick_primary, unpack_tree
 
 
-def write_report(run: Run, triage_report: dict, final: dict, tree: list[dict]) -> Path:
+def write_report(run: Run, triage_report: dict, final: dict, tree: list[dict],
+                 new_files: list[dict] | None = None) -> Path:
     lines = [
         f"# malloop report: {tree[0]['name']}",
         "",
@@ -39,10 +40,12 @@ def write_report(run: Run, triage_report: dict, final: dict, tree: list[dict]) -
     ]
     for kind, vals in (final.get("iocs") or {}).items():
         lines += [f"### {kind}", *[f"- `{v}`" for v in vals]]
-    if len(tree) > 1:
-        lines += ["", "## Container contents", "", "| id | depth | name | type | size | sha256 |", "|---|---|---|---|---|---|"]
-        lines += [f"| {n['id']} | {n['depth']} | `{n['name']}` | {n['type']} | {n['size']} | `{n['sha256'][:16]}` |"
-                  for n in tree]
+    for heading, nodes in (("Container contents", tree if len(tree) > 1 else []),
+                           ("Dropped files and memory dumps", new_files or [])):
+        if nodes:
+            lines += ["", f"## {heading}", "", "| id | depth | name | type | size | sha256 |", "|---|---|---|---|---|---|"]
+            lines += [f"| {n['id']} | {n['depth']} | `{n['name']}` | {n['type']} | {n['size']} | `{n['sha256'][:16]}` |"
+                      for n in nodes]
     lines += ["", "## Action trace"]
     for a in run.actions:
         if a.get("type") == "text":
@@ -125,7 +128,8 @@ def _pipeline(run: Run, sample: Path, static_only: bool, client, sandbox) -> Pat
                 "triage": triage_report, "static": static_report, "sample_strings_head": all_strings[:300]}
     final = run_agent(evidence, executor, client=client)
     run.save("final", final)
-    report = write_report(run, triage_report, final, tree)
+    new_files = compact_tree(list(executor.nodes.values())[len(tree):], executor.node_triage)
+    report = write_report(run, triage_report, final, tree, new_files)
     run.set_status("done")
     print(f"[+] verdict: {final.get('verdict')} ({final.get('confidence')})")
     print(f"[+] report: {report}")

@@ -14,11 +14,18 @@ import shutil
 import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 WORK = Path(os.environ.get("MALLOOP_GUEST_WORK", r"C:\malloop"))
 SAMPLE_DIR = WORK / "sample"
 OUT_DIR = WORK / "out"
+# Dropped files copied out of the guest after a run
+DROP_MAX_FILES = 40
+DROP_MAX_FILE_BYTES = 64 * 1024**2
+DROP_MAX_TOTAL_BYTES = 256 * 1024**2
+DROP_MAX_SECONDS = 45
+RUNNABLE = {".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl", ".msi", ".ps1", ".psm1", ".js", ".jse", ".vbs", ".vbe",
+            ".wsf", ".hta", ".bat", ".cmd", ".lnk", ".zip", ".7z", ".rar", ".jar", ".dat", ".bin", ".tmp"}
 TOKEN = ""
 state = {"sample": None}
 
@@ -61,6 +68,83 @@ def sysmon_events(since_iso: str) -> list[dict]:
     return parsed
 
 
+def collect_drops(events: list[dict], sample: str) -> tuple[list[dict], list[dict]]:
+    """Copy files created during the run (Sysmon event 11) into OUT_DIR under neutral names.
+
+    Files written by the sample or its child processes go first, runnable types ahead of the rest, so background
+    Windows activity or a flood of junk files can't use up the limits. Returns (collected, not collected).
+    """
+    ours = {sample.lower()}
+    ours |= {e["Image"].lower() for e in events
+             if e["id"] == 1 and "Image" in e and sample.lower() in e.get("CommandLine", "").lower()}
+    starts = [(e["ParentImage"].lower(), e["Image"].lower()) for e in events
+              if e["id"] == 1 and "Image" in e and "ParentImage" in e]
+    grew = True
+    while grew:
+        new = {image for parent, image in starts if parent in ours} - ours
+        ours |= new
+        grew = bool(new)
+
+    writers = {}
+    for e in events:
+        path = e.get("TargetFilename", "")
+        # UNC paths could hang on the network. PowerShell writes the policy test file each time it starts.
+        if e["id"] != 11 or not path or path.startswith("\\\\") or "__PSScriptPolicyTest_" in path:
+            continue
+        if path.lower() == sample.lower() or Path(path).parent == OUT_DIR:
+            continue
+        image = e.get("Image", "")
+        known = writers.get(path)
+        if known is None or (image.lower() in ours and known.lower() not in ours):
+            writers[path] = image
+
+    def rank(item):
+        return item[1].lower() not in ours, PureWindowsPath(item[0]).suffix.lower() not in RUNNABLE
+
+    got, missed, total = [], [], 0
+    deadline = time.monotonic() + DROP_MAX_SECONDS
+    for path, image in sorted(writers.items(), key=rank):
+        reason = None
+        dest = OUT_DIR / f"drop{len(got) + 1:02}.bin"
+        try:
+            if len(got) >= DROP_MAX_FILES:
+                reason = f"file limit ({DROP_MAX_FILES}) reached"
+            elif time.monotonic() > deadline:
+                reason = "ran out of collection time"
+            elif not Path(path).is_file():
+                reason = "no longer on disk"
+            else:
+                with open(path, "rb") as f:
+                    data = f.read(DROP_MAX_FILE_BYTES + 1)
+                if len(data) > DROP_MAX_FILE_BYTES:
+                    reason = f"larger than {DROP_MAX_FILE_BYTES} bytes"
+                elif total + len(data) > DROP_MAX_TOTAL_BYTES:
+                    reason = f"total size limit ({DROP_MAX_TOTAL_BYTES} bytes) reached"
+                else:
+                    dest.write_bytes(data)
+                    total += len(data)
+        except (OSError, ValueError) as e:  # locked by another process, or an impossible path
+            reason = f"unreadable: {e}"
+        if reason is None:
+            got.append({"artifact": dest.name, "path": path, "image": image, "from_sample": image.lower() in ours})
+        elif len(missed) < 50:
+            missed.append({"path": path, "reason": reason})
+    return got, missed
+
+
+def dump_order(processes: dict, before: dict, root: int | None) -> list[int]:
+    """New processes to dump: the sample and its descendants first, then anything else that appeared."""
+    tree, seen = [root] if root in processes else [], {root}
+    grew = True
+    while grew:
+        new = [pid for pid, p in processes.items() if p.get("ParentProcessId") in seen and pid not in seen]
+        tree += new
+        seen.update(new)
+        grew = bool(new)
+    tree = [pid for pid in tree if pid not in before]
+    return tree + [pid for pid in processes if pid not in before and pid not in tree]
+
+
 def run_sample(duration: int, args: list[str], network: str, dump: bool = False) -> dict:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     sample = state["sample"]
@@ -96,7 +180,7 @@ def run_sample(duration: int, args: list[str], network: str, dump: bool = False)
     time.sleep(duration)
     after = snapshot_processes()
     if dump:
-        for pid in [pid for pid in after if pid not in before][:5]:
+        for pid in dump_order(after, before, launch.get("pid"))[:5]:
             dump_process(pid)
 
     if procmon:
@@ -114,10 +198,13 @@ def run_sample(duration: int, args: list[str], network: str, dump: bool = False)
     events = sysmon_events(start_iso)
     (OUT_DIR / "sysmon.json").write_text(json.dumps(events), encoding="utf-8")
     new_procs = [p for pid, p in after.items() if pid not in before]
-    artifacts = [p.name for p in OUT_DIR.iterdir() if p.is_file()]
+    dropped, missed = collect_drops(events, str(sample))
+    # Smallest first, so a huge memory dump can't use up the host's limit before the telemetry is copied.
+    artifacts = [p.name for p in sorted((p for p in OUT_DIR.iterdir() if p.is_file()), key=lambda p: p.stat().st_size)]
     return {"launch": launch, "duration": duration, "network": network,
             "new_processes": new_procs, "sysmon_event_count": len(events),
-            "sysmon_events": events, "artifacts": artifacts}
+            "sysmon_events": events, "artifacts": artifacts,
+            "dropped_files": dropped, "drops_not_collected": missed}
 
 
 def dump_process(pid: int) -> dict:
@@ -153,11 +240,11 @@ class Handler(BaseHTTPRequestHandler):
             f = OUT_DIR / Path(self.path.split("/artifact/", 1)[1]).name
             if not f.exists():
                 return self.send_error(404)
-            data = f.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            with f.open("rb") as src:  # streamed: full memory dumps can be hundreds of MB
+                self.send_response(200)
+                self.send_header("Content-Length", str(os.fstat(src.fileno()).st_size))
+                self.end_headers()
+                shutil.copyfileobj(src, self.wfile, 1 << 20)
             return
         self.send_error(404)
 

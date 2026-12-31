@@ -7,6 +7,8 @@ so nothing is ever executed.
 import http.client
 import threading
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -17,6 +19,7 @@ from malloop.guest import guest_agent
 from malloop.sandbox.base import Sandbox
 
 TOKEN = "test-token-123"
+REAL_RUN_SAMPLE = guest_agent.run_sample  # the `guest` fixture replaces it
 # Bytes that would trip naive multipart parsing: CRLFs, blank lines, and a fake boundary marker.
 SAMPLE_BYTES = b"MZ\r\n\r\n--not-the-boundary\r\n\x00\xff" * 50 + b"\r\n"
 
@@ -167,3 +170,119 @@ def test_artifact_download_cannot_traverse(guest):
         conn.close()
         assert resp.status == 404, path
         assert b"host secret" not in body
+
+
+# ---------------------------------------------------------------- dropped files and dumps
+
+def created(path, image="C:\\malloop\\sample\\x.exe"):
+    return {"id": 11, "TargetFilename": str(path), "Image": image}
+
+
+@pytest.fixture
+def drops(guest, tmp_path):
+    guest_agent.OUT_DIR.mkdir(parents=True)
+    d = tmp_path / "victim"
+    d.mkdir()
+    return d
+
+
+def test_collects_files_the_sample_dropped(drops):
+    payload, noise = drops / "stage2.dll", drops / "prefetch.dll"
+    payload.write_bytes(b"MZ payload")
+    noise.write_bytes(b"MZ noise")
+    child = "C:\\Users\\a\\child.exe"
+    events = [created(noise, "C:\\Windows\\svchost.exe"), created(payload, child), created(payload, child),
+              {"id": 1, "Image": child, "ParentImage": "C:\\malloop\\sample\\X.exe", "CommandLine": "child"},
+              created(drops / "deleted.exe"), created(guest_agent.OUT_DIR / "procmon.pml")]
+
+    got, missed = guest_agent.collect_drops(events, "C:\\malloop\\sample\\x.exe")
+
+    assert [(g["path"], g["from_sample"]) for g in got] == [(str(payload), True), (str(noise), False)]
+    assert (guest_agent.OUT_DIR / got[0]["artifact"]).read_bytes() == b"MZ payload"
+    assert missed == [{"path": str(drops / "deleted.exe"), "reason": "no longer on disk"}]
+
+
+def test_run_sample_reports_dumps_and_drops(drops, monkeypatch):
+    """The real run_sample with every process launch stubbed: nothing is executed."""
+    payload = drops / "stage2.exe"
+    snapshots = iter([{}, {70: {"ProcessId": 70, "ParentProcessId": 1}}])
+    monkeypatch.setattr(guest_agent, "snapshot_processes", lambda: next(snapshots))
+    monkeypatch.setattr(guest_agent, "ps", lambda *a, **kw: "")
+    monkeypatch.setattr(guest_agent.shutil, "which", lambda name: None)
+    monkeypatch.setattr(guest_agent.time, "sleep", lambda s: payload.write_bytes(b"MZ dropped"))
+    monkeypatch.setattr(guest_agent.subprocess, "Popen", lambda *a, **kw: SimpleNamespace(pid=70))
+    monkeypatch.setattr(guest_agent, "dump_process", lambda pid: (
+        guest_agent.OUT_DIR / f"pid{pid}.dmp").write_bytes(b"MDMP" * 100))
+    monkeypatch.setattr(guest_agent, "sysmon_events", lambda since: [created(payload)])
+    guest_agent.state["sample"] = Path("C:\\malloop\\sample\\x.exe")
+
+    report = REAL_RUN_SAMPLE(1, [], "none", dump=True)
+
+    assert report["dropped_files"] == [{"artifact": "drop01.bin", "path": str(payload), "from_sample": True,
+                                        "image": "C:\\malloop\\sample\\x.exe"}]
+    assert report["artifacts"] == ["drop01.bin", "sysmon.json", "pid70.dmp"]  # smallest first
+
+
+def test_drop_collection_is_bounded(drops, monkeypatch):
+    monkeypatch.setattr(guest_agent, "DROP_MAX_FILES", 2)
+    monkeypatch.setattr(guest_agent, "DROP_MAX_FILE_BYTES", 100)
+    paths = [drops / n for n in ("note1.txt", "note2.txt", "big.exe", "run.exe")]
+    for p in paths:
+        p.write_bytes(b"x" * (101 if p.name == "big.exe" else 10))
+    got, missed = guest_agent.collect_drops([created(p) for p in paths], "x.exe")
+    # runnable types go first, so a flood of other files can't push the payload out
+    assert [g["path"] for g in got] == [str(drops / "run.exe"), str(drops / "note1.txt")]
+    assert {m["path"]: m["reason"].split(" ")[0] for m in missed} == {str(paths[2]): "larger", str(paths[1]): "file"}
+
+
+def test_sample_processes_are_dumped_first():
+    procs = {p: {"ProcessId": p, "ParentProcessId": pp} for p, pp in [(5, 1), (6, 1), (90, 80), (80, 70), (70, 4)]}
+    assert guest_agent.dump_order(procs, before={6: {}}, root=70) == [70, 80, 90, 5]
+
+
+def detonate_with(monkeypatch, tmp_path, files, artifacts=None):
+    def run_sample(duration, args, network, dump=False):
+        guest_agent.OUT_DIR.mkdir(parents=True, exist_ok=True)
+        for name, data in files.items():
+            (guest_agent.OUT_DIR / name).write_bytes(data)
+        return {"artifacts": artifacts or list(files)}
+
+    monkeypatch.setattr(guest_agent, "run_sample", run_sample)
+    sample = tmp_path / "x.exe"
+    sample.write_bytes(b"MZ")
+    out = tmp_path / "out"
+    out.mkdir()
+    return RecordingVM().detonate(sample, 15, [], "none", out), out
+
+
+def test_artifact_download_is_bounded(guest, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ARTIFACT_MAX_FILE_BYTES", 1000)
+    monkeypatch.setattr(config, "ARTIFACT_MAX_TOTAL_BYTES", 1500)
+    report, out = detonate_with(monkeypatch, tmp_path, {"a": b"a" * 900, "b": b"b" * 1001, "c": b"c" * 900, "d": b"d"})
+    assert sorted(p.name for p in out.iterdir()) == ["a", "d"]     # nothing partial is left behind
+    assert [m["name"] for m in report["artifacts_not_collected"]] == ["b", "c"]
+
+
+def test_hostile_artifact_list(guest, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ARTIFACT_MAX_FILES", 2)  # two are requested: "7" and "ok"
+    report, out = detonate_with(monkeypatch, tmp_path, {"ok": b"1", "late": b"1"},
+                                artifacts=[7, "file:stream", "NUL", "ok", "late"])
+    assert [p.name for p in out.iterdir()] == ["ok"]
+    assert len(report["artifacts_not_collected"]) == 4
+
+
+def test_artifact_redirects_are_not_followed(guest, tmp_path, monkeypatch):
+    """A compromised guest must not be able to point the host at another server."""
+    real = guest_agent.Handler.do_GET
+
+    def do_GET(self):
+        if self.path != "/artifact/a":
+            return real(self)
+        self.send_response(302)
+        self.send_header("Location", "/artifact/secret")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    monkeypatch.setattr(guest_agent.Handler, "do_GET", do_GET)
+    report, out = detonate_with(monkeypatch, tmp_path, {"a": b"1", "secret": b"2"}, artifacts=["a"])
+    assert list(out.iterdir()) == [] and report["artifacts_not_collected"][0]["name"] == "a"

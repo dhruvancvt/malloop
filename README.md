@@ -19,6 +19,7 @@ budgeted and logged to `runs/<id>/trace.jsonl`.
 | Path | Role |
 |---|---|
 | `malloop/unpack.py` | Stage 0: bounded recursive unpacking of zip/dmg (+ 7-Zip formats) |
+| `malloop/minidump.py` | Rebuilds PEs from process memory dumps |
 | `malloop/triage.py` | Stage 1: pure-Python triage, never executes the sample |
 | `malloop/static_analysis.py` | Stage 2: capa / FLOSS / Ghidra headless wrappers |
 | `ghidra_scripts/` | Ghidra post-scripts: overview, decompile, xrefs |
@@ -87,6 +88,26 @@ The guest's default gateway is the host, so **isolation depends on the host not 
 IP routing or Internet Connection Sharing on the host-only adapter. Check with
 `Get-NetIPInterface -AddressFamily IPv4 | Where-Object Forwarding -eq Enabled`, which should print nothing.
 
+## Dropped files and memory dumps
+
+After a detonation, files that came out of it join the same file tree as unpacked archive contents, so the agent
+can `switch_target` to them, run the full static stage on them, or detonate them in turn.
+
+- **Dropped files.** The guest agent copies out files named in Sysmon's file-create events (ID 11): up to 40 files,
+  64 MB each, 256 MB in total. Files written by the sample and its child processes go first. Files that were
+  deleted, renamed or locked before the run ended are listed in `drops_not_collected`. What Sysmon logs depends on
+  its config: SwiftOnSecurity's only records some extensions and folders.
+- **Memory dumps** (`dump_new_processes`, needs `procdump` in the guest). The host scans each dump for PEs and
+  rebuilds up to `MALLOOP_CARVE_MAX_PES` of them. Images the loader doesn't list, such as injected or unpacked
+  payloads, go first, then the main image. Listed modules in Windows system folders are skipped, and payloads that
+  wipe their PE headers aren't found. On the dump itself, `search_strings` searches the whole process memory.
+  A submitted `.dmp` file is handled the same way.
+
+The guest agent in the `clean` snapshot does the collecting. After updating malloop, **copy the new
+`malloop/guest/guest_agent.py` into the VM and retake the snapshot**; an older one still works but collects no
+dropped files. Everything the guest reports is treated as hostile: file names, counts, sizes and transfer time are
+bounded on the host (`MALLOOP_ARTIFACT_*`).
+
 ## Recursive unpacking
 
 Containers are unpacked recursively before triage. Every extracted file becomes a node in a tree
@@ -97,6 +118,7 @@ and can `switch_target` to any other node.
 | Format | Handler |
 |---|---|
 | ZIP | `zipfile` / `pyzipper` (AES). Tries `infected`, `malware`, `virus` as passwords. |
+| Process memory dump (minidump) | Built in (`malloop/minidump.py`). Rebuilds the PEs found in memory; see [Dropped files and memory dumps](#dropped-files-and-memory-dumps). |
 | DMG | 7-Zip if installed (full HFS+/APFS with filenames). Otherwise a built-in UDIF decoder (zlib, bzip2, ADC, LZMA, raw) rebuilds the disk image and carves Mach-O binaries (thin and fat) from it. |
 | 7z, RAR, HFS, APFS | 7-Zip only |
 
@@ -321,7 +343,8 @@ The worker is stateless: each request writes the upload to a temp file, runs the
 `MALLOOP_SANDBOX`, `MALLOOP_VM_NAME`, `MALLOOP_VM_SNAPSHOT`, `MALLOOP_GUEST_URL`, `MALLOOP_GUEST_TOKEN`,
 `MALLOOP_STATIC_WORKER_URL`, `MALLOOP_STATIC_WORKER_TOKEN`, `MALLOOP_STATIC_WORKER_TIMEOUT`,
 `MALLOOP_VIEWER_HOST`, `MALLOOP_VIEWER_PORT`, `MALLOOP_PCAP_MAX_BYTES`, `MALLOOP_PCAP_MAX_PACKETS`,
-`MALLOOP_FAKEDNS_BIND`, `MALLOOP_FAKEDNS_PORT`,
+`MALLOOP_FAKEDNS_BIND`, `MALLOOP_FAKEDNS_PORT`, `MALLOOP_ARTIFACT_MAX_FILES`, `MALLOOP_ARTIFACT_MAX_FILE_BYTES`,
+`MALLOOP_ARTIFACT_MAX_TOTAL_BYTES`, `MALLOOP_ARTIFACT_MAX_SECONDS`, `MALLOOP_CARVE_MAX_PES`, `MALLOOP_CARVE_MAX_PE_BYTES`,
 `GHIDRA_HEADLESS`, `CAPA_BIN`, `FLOSS_BIN`, `SEVEN_ZIP`, `VBOXMANAGE`, `MALLOOP_UNPACK_*`. See `malloop/config.py`.
 
 ## Safety notes

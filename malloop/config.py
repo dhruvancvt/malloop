@@ -44,6 +44,10 @@ UNPACK_MAX_TOTAL_BYTES = int(_env("MALLOOP_UNPACK_MAX_TOTAL_BYTES", str(2 * 1024
 UNPACK_MAX_FILE_BYTES = int(_env("MALLOOP_UNPACK_MAX_FILE_BYTES", str(512 * 1024**2)))
 UNPACK_MAX_RATIO = int(_env("MALLOOP_UNPACK_MAX_RATIO", "250"))
 
+# PEs rebuilt from process memory dumps
+CARVE_MAX_PES = int(_env("MALLOOP_CARVE_MAX_PES", "12"))  # per dump
+CARVE_MAX_PE_BYTES = int(_env("MALLOOP_CARVE_MAX_PE_BYTES", str(128 * 1024**2)))
+
 # Sandbox
 SANDBOX_BACKEND = _env("MALLOOP_SANDBOX", "virtualbox")  # virtualbox | hyperv | none
 VM_NAME = _env("MALLOOP_VM_NAME", "malloop-win10")
@@ -52,6 +56,12 @@ VM_SNAPSHOT = _env("MALLOOP_VM_SNAPSHOT", "clean")
 GUEST_URL = _env("MALLOOP_GUEST_URL", "http://192.168.56.10:8765")
 GUEST_TOKEN = _env("MALLOOP_GUEST_TOKEN", "change-me")
 VBOXMANAGE = _env("VBOXMANAGE", r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe")
+
+# Files copied out of the guest after a detonation (telemetry, dropped files, memory dumps), per detonation.
+ARTIFACT_MAX_FILES = int(_env("MALLOOP_ARTIFACT_MAX_FILES", "60"))
+ARTIFACT_MAX_FILE_BYTES = int(_env("MALLOOP_ARTIFACT_MAX_FILE_BYTES", str(512 * 1024**2)))
+ARTIFACT_MAX_TOTAL_BYTES = int(_env("MALLOOP_ARTIFACT_MAX_TOTAL_BYTES", str(2 * 1024**3)))
+ARTIFACT_MAX_SECONDS = int(_env("MALLOOP_ARTIFACT_MAX_SECONDS", "600"))
 
 # Traffic capture during detonation (VirtualBox NIC trace), parsed on the host with these bounds.
 PCAP_MAX_BYTES = int(_env("MALLOOP_PCAP_MAX_BYTES", str(64 * 1024**2)))
